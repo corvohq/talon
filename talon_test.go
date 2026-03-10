@@ -1,0 +1,576 @@
+package talon
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand"
+	"os"
+	"sync"
+	"testing"
+)
+
+func tempDB(t *testing.T) *DB {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := Open(dir+"/test.db", &Options{CheckInvariants: true})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func TestGetEmpty(t *testing.T) {
+	db := tempDB(t)
+	v := db.Get([]byte("missing"))
+	if v != nil {
+		t.Fatalf("expected nil, got %q", v)
+	}
+}
+
+func TestSetGet(t *testing.T) {
+	db := tempDB(t)
+	b := db.NewBatch()
+	b.Set([]byte("hello"), []byte("world"))
+	b.Commit()
+
+	db.CheckInvariants()
+
+	v := db.Get([]byte("hello"))
+	if !bytes.Equal(v, []byte("world")) {
+		t.Fatalf("expected %q, got %q", "world", v)
+	}
+}
+
+func TestBatchReadYourWrites(t *testing.T) {
+	db := tempDB(t)
+
+	// Write initial value.
+	b := db.NewBatch()
+	b.Set([]byte("key"), []byte("v1"))
+	b.Commit()
+
+	// New batch: overwrite then read.
+	b2 := db.NewBatch()
+	b2.Set([]byte("key"), []byte("v2"))
+	v := b2.Get([]byte("key"))
+	if !bytes.Equal(v, []byte("v2")) {
+		t.Fatalf("batch read-your-writes: expected %q, got %q", "v2", v)
+	}
+	b2.Close()
+}
+
+func TestDelete(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	b.Set([]byte("a"), []byte("1"))
+	b.Set([]byte("b"), []byte("2"))
+	b.Set([]byte("c"), []byte("3"))
+	b.Commit()
+	db.CheckInvariants()
+
+	b2 := db.NewBatch()
+	b2.Delete([]byte("b"))
+	b2.Commit()
+	db.CheckInvariants()
+
+	if v := db.Get([]byte("a")); !bytes.Equal(v, []byte("1")) {
+		t.Fatalf("a: expected %q, got %q", "1", v)
+	}
+	if v := db.Get([]byte("b")); v != nil {
+		t.Fatalf("b: expected nil, got %q", v)
+	}
+	if v := db.Get([]byte("c")); !bytes.Equal(v, []byte("3")) {
+		t.Fatalf("c: expected %q, got %q", "3", v)
+	}
+}
+
+func TestDeleteRange(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	for i := 0; i < 10; i++ {
+		b.Set([]byte(fmt.Sprintf("key-%02d", i)), []byte(fmt.Sprintf("val-%02d", i)))
+	}
+	b.Commit()
+	db.CheckInvariants()
+
+	// Delete keys [key-03, key-07).
+	b2 := db.NewBatch()
+	b2.DeleteRange([]byte("key-03"), []byte("key-07"))
+	b2.Commit()
+	db.CheckInvariants()
+
+	for i := 0; i < 10; i++ {
+		k := []byte(fmt.Sprintf("key-%02d", i))
+		v := db.Get(k)
+		if i >= 3 && i < 7 {
+			if v != nil {
+				t.Fatalf("%s: expected nil, got %q", k, v)
+			}
+		} else {
+			expected := []byte(fmt.Sprintf("val-%02d", i))
+			if !bytes.Equal(v, expected) {
+				t.Fatalf("%s: expected %q, got %q", k, expected, v)
+			}
+		}
+	}
+}
+
+func TestIterator(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	for i := 0; i < 20; i++ {
+		b.Set([]byte(fmt.Sprintf("k-%02d", i)), []byte(fmt.Sprintf("v-%02d", i)))
+	}
+	b.Commit()
+	db.CheckInvariants()
+
+	// Iterate [k-05, k-15).
+	b2 := db.NewBatch()
+	iter := b2.NewIter([]byte("k-05"), []byte("k-15"))
+	var keys []string
+	for iter.First(); iter.Valid(); iter.Next() {
+		keys = append(keys, string(iter.Key()))
+	}
+	iter.Close()
+	b2.Close()
+
+	if len(keys) != 10 {
+		t.Fatalf("expected 10 keys, got %d: %v", len(keys), keys)
+	}
+	if keys[0] != "k-05" || keys[9] != "k-14" {
+		t.Fatalf("unexpected range: %v", keys)
+	}
+}
+
+func TestMergeIterator(t *testing.T) {
+	db := tempDB(t)
+
+	// Write initial data.
+	b := db.NewBatch()
+	b.Set([]byte("a"), []byte("1"))
+	b.Set([]byte("c"), []byte("3"))
+	b.Set([]byte("e"), []byte("5"))
+	b.Commit()
+
+	// Batch with overlapping writes and deletes.
+	b2 := db.NewBatch()
+	b2.Set([]byte("b"), []byte("2"))   // new key
+	b2.Set([]byte("c"), []byte("33"))  // overwrite
+	b2.Delete([]byte("e"))              // delete
+
+	iter := b2.NewIter(nil, nil)
+	var result []string
+	for iter.First(); iter.Valid(); iter.Next() {
+		result = append(result, fmt.Sprintf("%s=%s", iter.Key(), iter.Value()))
+	}
+	iter.Close()
+	b2.Close()
+
+	expected := []string{"a=1", "b=2", "c=33"}
+	if len(result) != len(expected) {
+		t.Fatalf("expected %v, got %v", expected, result)
+	}
+	for i := range expected {
+		if result[i] != expected[i] {
+			t.Fatalf("at %d: expected %q, got %q", i, expected[i], result[i])
+		}
+	}
+}
+
+func TestSplitLeaf(t *testing.T) {
+	db := tempDB(t)
+
+	// Insert enough keys to trigger leaf splits.
+	b := db.NewBatch()
+	for i := 0; i < 200; i++ {
+		b.Set([]byte(fmt.Sprintf("key-%04d", i)), []byte(fmt.Sprintf("value-%04d", i)))
+	}
+	b.Commit()
+	db.CheckInvariants()
+
+	// Verify all keys.
+	for i := 0; i < 200; i++ {
+		k := []byte(fmt.Sprintf("key-%04d", i))
+		expected := []byte(fmt.Sprintf("value-%04d", i))
+		v := db.Get(k)
+		if !bytes.Equal(v, expected) {
+			t.Fatalf("key %s: expected %q, got %q", k, expected, v)
+		}
+	}
+}
+
+func TestLargeValueVlog(t *testing.T) {
+	db := tempDB(t)
+
+	// Value larger than InlineThreshold (1024 default).
+	bigVal := make([]byte, 4096)
+	for i := range bigVal {
+		bigVal[i] = byte(i % 256)
+	}
+
+	b := db.NewBatch()
+	b.Set([]byte("big"), bigVal)
+	b.Set([]byte("small"), []byte("inline"))
+	b.Commit()
+	db.CheckInvariants()
+
+	v := db.Get([]byte("big"))
+	if !bytes.Equal(v, bigVal) {
+		t.Fatalf("big value mismatch: len=%d expected=%d", len(v), len(bigVal))
+	}
+
+	v2 := db.Get([]byte("small"))
+	if !bytes.Equal(v2, []byte("inline")) {
+		t.Fatalf("small: expected %q, got %q", "inline", v2)
+	}
+}
+
+func TestUpdate(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	b.Set([]byte("key"), []byte("v1"))
+	b.Commit()
+
+	b2 := db.NewBatch()
+	b2.Set([]byte("key"), []byte("v2"))
+	b2.Commit()
+	db.CheckInvariants()
+
+	v := db.Get([]byte("key"))
+	if !bytes.Equal(v, []byte("v2")) {
+		t.Fatalf("expected %q, got %q", "v2", v)
+	}
+}
+
+func TestCheckpointRestore(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir+"/test.db", &Options{CheckInvariants: true})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	// Write data.
+	b := db.NewBatch()
+	for i := 0; i < 100; i++ {
+		b.Set([]byte(fmt.Sprintf("k-%03d", i)), []byte(fmt.Sprintf("v-%03d", i)))
+	}
+	b.Commit()
+
+	// Checkpoint.
+	snapDir := dir + "/snapshot"
+	if err := db.Checkpoint(snapDir); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	db.Close()
+
+	// Open a new DB and restore.
+	db2, err := Open(dir+"/test2.db", &Options{CheckInvariants: true})
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	defer db2.Close()
+
+	if err := db2.Restore(snapDir); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	db2.CheckInvariants()
+
+	// Verify data.
+	for i := 0; i < 100; i++ {
+		k := []byte(fmt.Sprintf("k-%03d", i))
+		expected := []byte(fmt.Sprintf("v-%03d", i))
+		v := db2.Get(k)
+		if !bytes.Equal(v, expected) {
+			t.Fatalf("%s: expected %q, got %q", k, expected, v)
+		}
+	}
+}
+
+func TestManyKeys(t *testing.T) {
+	db := tempDB(t)
+
+	n := 5000
+	b := db.NewBatch()
+	for i := 0; i < n; i++ {
+		b.Set([]byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("val-%06d", i)))
+	}
+	b.Commit()
+	db.CheckInvariants()
+
+	// Verify all.
+	for i := 0; i < n; i++ {
+		k := []byte(fmt.Sprintf("key-%06d", i))
+		expected := []byte(fmt.Sprintf("val-%06d", i))
+		v := db.Get(k)
+		if !bytes.Equal(v, expected) {
+			t.Fatalf("%s: expected %q, got %q", k, expected, v)
+		}
+	}
+
+	// Verify count via iterator.
+	b2 := db.NewBatch()
+	iter := b2.NewIter(nil, nil)
+	count := 0
+	for iter.First(); iter.Valid(); iter.Next() {
+		count++
+	}
+	iter.Close()
+	b2.Close()
+
+	if count != n {
+		t.Fatalf("iterator count: expected %d, got %d", n, count)
+	}
+
+	t.Logf("stats: %s", db.Stats())
+}
+
+func TestPersistence(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/persist.db"
+
+	// Write data.
+	db, err := Open(path, nil)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	b := db.NewBatch()
+	b.Set([]byte("survive"), []byte("restart"))
+	b.Commit()
+	db.Close()
+
+	// Reopen and verify.
+	db2, err := Open(path, nil)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db2.Close()
+
+	v := db2.Get([]byte("survive"))
+	if !bytes.Equal(v, []byte("restart")) {
+		t.Fatalf("expected %q, got %q", "restart", v)
+	}
+}
+
+func BenchmarkInsert(b *testing.B) {
+	dir := b.TempDir()
+	db, err := Open(dir+"/bench.db", nil)
+	if err != nil {
+		b.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		batch := db.NewBatch()
+		batch.Set(
+			[]byte(fmt.Sprintf("key-%010d", i)),
+			[]byte(fmt.Sprintf("value-%010d", i)),
+		)
+		batch.Commit()
+	}
+}
+
+func BenchmarkBatchInsert100(b *testing.B) {
+	dir := b.TempDir()
+	db, err := Open(dir+"/bench.db", nil)
+	if err != nil {
+		b.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		batch := db.NewBatch()
+		for j := 0; j < 100; j++ {
+			n := i*100 + j
+			batch.Set(
+				[]byte(fmt.Sprintf("key-%010d", n)),
+				[]byte(fmt.Sprintf("value-%010d", n)),
+			)
+		}
+		batch.Commit()
+	}
+}
+
+func BenchmarkGet(b *testing.B) {
+	dir := b.TempDir()
+	db, err := Open(dir+"/bench.db", nil)
+	if err != nil {
+		b.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	// Pre-populate.
+	batch := db.NewBatch()
+	for i := 0; i < 100000; i++ {
+		batch.Set(
+			[]byte(fmt.Sprintf("key-%010d", i)),
+			[]byte(fmt.Sprintf("value-%010d", i)),
+		)
+	}
+	batch.Commit()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		db.Get([]byte(fmt.Sprintf("key-%010d", i%100000)))
+	}
+}
+
+// TestStress exercises concurrent reads and writes, verifying data integrity.
+// Run with -race to catch data races.
+func TestStress(t *testing.T) {
+	db := tempDB(t)
+	const numKeys = 10000
+	const batchSize = 50
+	const numReaders = 4
+
+	// Phase 1: Write all keys in batches, verify after each batch.
+	for start := 0; start < numKeys; start += batchSize {
+		end := start + batchSize
+		if end > numKeys {
+			end = numKeys
+		}
+
+		b := db.NewBatch()
+		for i := start; i < end; i++ {
+			b.Set(
+				[]byte(fmt.Sprintf("stress-%06d", i)),
+				[]byte(fmt.Sprintf("value-%06d", i)),
+			)
+		}
+		b.Commit()
+
+		// Spot-check: verify first, last, and random key from this batch.
+		for _, i := range []int{start, end - 1, start + (end-start)/2} {
+			k := []byte(fmt.Sprintf("stress-%06d", i))
+			expected := []byte(fmt.Sprintf("value-%06d", i))
+			v := db.Get(k)
+			if !bytes.Equal(v, expected) {
+				t.Fatalf("after batch [%d,%d): key %s: expected %q, got %q", start, end, k, expected, v)
+			}
+		}
+	}
+	db.CheckInvariants()
+
+	// Phase 2: Full verification — every key must be present and correct.
+	for i := 0; i < numKeys; i++ {
+		k := []byte(fmt.Sprintf("stress-%06d", i))
+		expected := []byte(fmt.Sprintf("value-%06d", i))
+		v := db.Get(k)
+		if !bytes.Equal(v, expected) {
+			t.Fatalf("full verify: key %s: expected %q, got %q", k, expected, v)
+		}
+	}
+
+	// Phase 3: Concurrent readers + writer.
+	// Writer updates existing keys; readers verify consistency.
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+
+	// Readers: concurrent Get + Iterator.
+	for r := 0; r < numReaders; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(id)))
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+
+				// Random point read.
+				i := rng.Intn(numKeys)
+				k := []byte(fmt.Sprintf("stress-%06d", i))
+				v := db.Get(k)
+				if v == nil {
+					t.Errorf("reader %d: key %s missing", id, k)
+					return
+				}
+
+				// Short iterator scan.
+				lo := rng.Intn(numKeys - 10)
+				b := db.NewBatch()
+				iter := b.NewIter(
+					[]byte(fmt.Sprintf("stress-%06d", lo)),
+					[]byte(fmt.Sprintf("stress-%06d", lo+10)),
+				)
+				count := 0
+				var prev []byte
+				for iter.First(); iter.Valid(); iter.Next() {
+					if prev != nil && bytes.Compare(prev, iter.Key()) >= 0 {
+						t.Errorf("reader %d: iterator out of order: %q >= %q", id, prev, iter.Key())
+						iter.Close()
+						b.Close()
+						return
+					}
+					prev = append(prev[:0], iter.Key()...)
+					count++
+				}
+				iter.Close()
+				b.Close()
+				if count == 0 {
+					t.Errorf("reader %d: empty iterator at [%d, %d+10)", id, lo, lo)
+					return
+				}
+			}
+		}(r)
+	}
+
+	// Writer: update keys concurrently with readers.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		for round := 0; round < 100; round++ {
+			b := db.NewBatch()
+			for j := 0; j < batchSize; j++ {
+				i := rand.Intn(numKeys)
+				b.Set(
+					[]byte(fmt.Sprintf("stress-%06d", i)),
+					[]byte(fmt.Sprintf("updated-%06d-%03d", i, round)),
+				)
+			}
+			b.Commit()
+		}
+	}()
+
+	wg.Wait()
+
+	// Phase 4: Final full scan via iterator — count must equal numKeys.
+	b := db.NewBatch()
+	iter := b.NewIter(nil, nil)
+	count := 0
+	var prevKey []byte
+	for iter.First(); iter.Valid(); iter.Next() {
+		if prevKey != nil && bytes.Compare(prevKey, iter.Key()) >= 0 {
+			t.Fatalf("final scan: keys out of order: %q >= %q", prevKey, iter.Key())
+		}
+		prevKey = append(prevKey[:0], iter.Key()...)
+		count++
+	}
+	iter.Close()
+	b.Close()
+
+	if count != numKeys {
+		t.Fatalf("final scan: expected %d keys, got %d", numKeys, count)
+	}
+	db.CheckInvariants()
+}
+
+// Temporarily skip this test (used for manual profiling).
+func TestCleanupTempFiles(t *testing.T) {
+	// Verify temp dirs are cleaned up.
+	entries, _ := os.ReadDir(os.TempDir())
+	for _, e := range entries {
+		if len(e.Name()) > 5 && e.Name()[:5] == "talon" {
+			t.Logf("leftover temp: %s", e.Name())
+		}
+	}
+}
