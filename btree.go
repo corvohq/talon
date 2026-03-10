@@ -388,11 +388,20 @@ func (t *btree) bulkInsert(mutations []mutation) {
 			leafUpper = parentCells[path[depth-2].index].key
 		}
 
-		// Byte budget: allow growth up to 2x page capacity so one split suffices.
-		maxBytes := 2 * (t.pageSize - pageHeaderSize)
+		// Track max cell size and total bytes for split-safe budget.
+		// Budget: 2*capacity - maxCell guarantees a valid byte-balanced
+		// split point exists, because the valid range [total-capacity, capacity]
+		// has width 2*capacity - total ≥ maxCell, so at least one cell
+		// boundary falls within it.
+		capacity := t.pageSize - pageHeaderSize
 		usedBytes := 0
+		maxCell := 0
 		for _, c := range cells {
-			usedBytes += leafCellSize(len(c.key), len(c.value), c.isVlog)
+			s := leafCellSize(len(c.key), len(c.value), c.isVlog)
+			usedBytes += s
+			if s > maxCell {
+				maxCell = s
+			}
 		}
 
 		// Apply mutations that belong in this leaf, respecting the budget.
@@ -423,6 +432,10 @@ func (t *btree) bulkInsert(mutations []mutation) {
 					vlogLen: m.vlogLen,
 				}
 				newCellSize := leafCellSize(len(m.key), len(m.value), m.isVlog)
+				if newCellSize > maxCell {
+					maxCell = newCellSize
+				}
+				budget := 2*capacity - maxCell
 
 				if insertIdx < len(cells) && bytes.Equal(cells[insertIdx].key, mk) {
 					// Update existing — adjust size.
@@ -431,7 +444,7 @@ func (t *btree) bulkInsert(mutations []mutation) {
 					cells[insertIdx] = newCell
 				} else {
 					// New insert — check budget.
-					if usedBytes+newCellSize > maxBytes {
+					if usedBytes+newCellSize > budget {
 						break // split current batch, continue in next iteration
 					}
 					usedBytes += newCellSize
@@ -620,13 +633,47 @@ func (t *btree) splitUpward(path []pathEntry) {
 	}
 }
 
-// splitLeaf splits a leaf page in half. Returns the separator key and
+// splitLeaf splits a leaf page by byte size. Returns the separator key and
 // the new right page.
+//
+// Splits at the byte-balanced midpoint where both halves fit within page
+// capacity. This is critical because cells have variable sizes (key lengths,
+// inline vs vlog values), so splitting by count can leave one half overflowing.
 func (t *btree) splitLeaf(p *page) ([]byte, *page) {
 	cells := t.parseLeafCellsMut(p)
-	mid := len(cells) / 2
-	assert(mid > 0, "splitLeaf: cannot split page with %d cells", len(cells))
+	if len(cells) < 2 {
+		panic(fmt.Sprintf("talon: splitLeaf: cannot split page %d with %d cells", p.id, len(cells)))
+	}
 
+	capacity := t.pageSize - pageHeaderSize
+	totalBytes := 0
+	for _, c := range cells {
+		totalBytes += leafCellSize(len(c.key), len(c.value), c.isVlog)
+	}
+
+	// Find byte-balanced split: walk cells accumulating left bytes,
+	// pick the point closest to totalBytes/2 where both halves fit.
+	// The caller (bulkInsert) enforces budget ≤ 2*capacity - maxCell,
+	// guaranteeing at least one valid split point exists.
+	leftBytes := 0
+	mid := 1
+	bestDist := totalBytes
+	for i := 0; i < len(cells)-1; i++ {
+		leftBytes += leafCellSize(len(cells[i].key), len(cells[i].value), cells[i].isVlog)
+		rightBytes := totalBytes - leftBytes
+		if leftBytes > capacity || rightBytes > capacity {
+			continue
+		}
+		half := totalBytes / 2
+		dist := leftBytes - half
+		if dist < 0 {
+			dist = -dist
+		}
+		if dist < bestDist {
+			bestDist = dist
+			mid = i + 1
+		}
+	}
 	leftCells := cells[:mid]
 	rightCells := cells[mid:]
 
@@ -655,12 +702,47 @@ func (t *btree) splitLeaf(p *page) ([]byte, *page) {
 	return sep, right
 }
 
-// splitInternal splits an internal page. Returns the promoted key and
-// the new right page.
+// splitInternal splits an internal page by byte size. Returns the promoted
+// key and the new right page.
+//
+// For a split at index mid: cells[mid].key is promoted, left gets
+// cells[:mid] + rightmost child (10 bytes), right gets cells[mid+1:].
 func (t *btree) splitInternal(p *page) ([]byte, *page) {
 	cells := t.parseInternalCells(p)
-	mid := len(cells) / 2
-	assert(mid > 0, "splitInternal: cannot split page with %d cells", len(cells))
+	if len(cells) < 3 {
+		panic(fmt.Sprintf("talon: splitInternal: cannot split page %d with %d cells", p.id, len(cells)))
+	}
+
+	capacity := t.pageSize - pageHeaderSize
+	rightmostSize := internalCellSize(0) // 10 bytes for nil-key rightmost child
+
+	// Find byte-balanced split point.
+	// Left = cells[:mid] + rightmost child. Right = cells[mid+1:].
+	// cells[mid].key is promoted (not stored in either page).
+	mid := 1
+	bestDist := capacity * 2
+	for m := 1; m < len(cells)-1; m++ {
+		leftBytes := rightmostSize
+		for i := 0; i < m; i++ {
+			leftBytes += internalCellSize(len(cells[i].key))
+		}
+		rightBytes := 0
+		for i := m + 1; i < len(cells); i++ {
+			rightBytes += internalCellSize(len(cells[i].key))
+		}
+		if leftBytes > capacity || rightBytes > capacity {
+			continue
+		}
+		half := (leftBytes + rightBytes) / 2
+		dist := leftBytes - half
+		if dist < 0 {
+			dist = -dist
+		}
+		if dist < bestDist {
+			bestDist = dist
+			mid = m
+		}
+	}
 
 	// Promote cells[mid].key. Its child becomes the rightmost child of left.
 	promotedKey := make([]byte, len(cells[mid].key))

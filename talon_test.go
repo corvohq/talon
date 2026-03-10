@@ -564,6 +564,74 @@ func TestStress(t *testing.T) {
 	db.CheckInvariants()
 }
 
+// TestSplitLeafVariableSizes exercises the byte-balanced split path by
+// inserting a mix of large and small cells into the same leaf via bulk
+// insert. With count-based splitting, the large cells would all land on
+// one side and overflow page capacity.
+func TestSplitLeafVariableSizes(t *testing.T) {
+	db := tempDB(t)
+
+	// Phase 1: Bulk insert keys with highly variable value sizes.
+	// Use a common prefix so they all target the same leaf initially.
+	b := db.NewBatch()
+	for i := 0; i < 50; i++ {
+		key := []byte(fmt.Sprintf("pfx-%04d", i))
+		var val []byte
+		if i%5 == 0 {
+			// Large inline value (near maxInlineVal).
+			val = make([]byte, 900)
+			for j := range val {
+				val[j] = byte(i)
+			}
+		} else {
+			// Small value.
+			val = []byte(fmt.Sprintf("v%d", i))
+		}
+		b.Set(key, val)
+	}
+	b.Commit()
+	db.CheckInvariants()
+
+	// Phase 2: Verify all keys survived the split.
+	for i := 0; i < 50; i++ {
+		key := []byte(fmt.Sprintf("pfx-%04d", i))
+		v := db.Get(key)
+		if v == nil {
+			t.Fatalf("key %s missing after split", key)
+		}
+		if i%5 == 0 {
+			if len(v) != 900 {
+				t.Fatalf("key %s: expected 900 bytes, got %d", key, len(v))
+			}
+		}
+	}
+
+	// Phase 3: Add more skewed data — all large values in one key range.
+	b2 := db.NewBatch()
+	for i := 0; i < 30; i++ {
+		key := []byte(fmt.Sprintf("zzz-%04d", i))
+		val := make([]byte, 800+i)
+		for j := range val {
+			val[j] = byte(i)
+		}
+		b2.Set(key, val)
+	}
+	b2.Commit()
+	db.CheckInvariants()
+
+	// Verify.
+	for i := 0; i < 30; i++ {
+		key := []byte(fmt.Sprintf("zzz-%04d", i))
+		v := db.Get(key)
+		if v == nil {
+			t.Fatalf("key %s missing", key)
+		}
+		if len(v) != 800+i {
+			t.Fatalf("key %s: expected %d bytes, got %d", key, 800+i, len(v))
+		}
+	}
+}
+
 // Temporarily skip this test (used for manual profiling).
 func TestCleanupTempFiles(t *testing.T) {
 	// Verify temp dirs are cleaned up.
