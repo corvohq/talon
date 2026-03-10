@@ -3,7 +3,6 @@ package talon
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"os"
 )
 
@@ -25,12 +24,14 @@ const (
 )
 
 type valueLog struct {
-	f    *os.File
+	fs   FS
+	path string
+	f    File
 	size int64 // current append position
 }
 
-func openValueLog(path string) (*valueLog, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+func openValueLog(fs FS, path string) (*valueLog, error) {
+	f, err := fs.Open(path, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +42,7 @@ func openValueLog(path string) (*valueLog, error) {
 		return nil, err
 	}
 
-	vl := &valueLog{f: f, size: info.Size()}
+	vl := &valueLog{fs: fs, path: path, f: f, size: info.Size()}
 
 	if vl.size == 0 {
 		// Initialize header.
@@ -108,59 +109,65 @@ func (vl *valueLog) copyTo(dst string) error {
 		return fmt.Errorf("sync vlog before copy: %w", err)
 	}
 
-	src, err := os.Open(vl.f.Name())
+	src, err := vl.fs.Open(vl.path, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
 
 	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	out, err := vl.fs.Open(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return err
 	}
 
-	if _, err := io.CopyN(out, src, vl.size); err != nil {
+	if err := copyFileN(out, src, vl.size); err != nil {
 		out.Close()
-		os.Remove(tmp)
+		vl.fs.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
+		vl.fs.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	return vl.fs.Rename(tmp, dst)
 }
 
 // restoreFrom replaces the value log with the snapshot at src path.
 func (vl *valueLog) restoreFrom(src string) error {
 	vl.f.Close()
 
-	in, err := os.Open(src)
+	in, err := vl.fs.Open(src, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	inInfo, err := in.Stat()
+	if err != nil {
+		in.Close()
+		return err
+	}
+	inSize := inInfo.Size()
 
-	tmp := vl.f.Name() + ".tmp"
-	out, err := os.Create(tmp)
+	tmp := vl.path + ".tmp"
+	out, err := vl.fs.Open(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
+		in.Close()
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if err := copyFileAll(out, in, inSize); err != nil {
 		out.Close()
-		os.Remove(tmp)
+		in.Close()
+		vl.fs.Remove(tmp)
 		return err
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, vl.f.Name()); err != nil {
+	out.Close()
+	in.Close()
+
+	if err := vl.fs.Rename(tmp, vl.path); err != nil {
 		return err
 	}
 
-	f, err := os.OpenFile(vl.f.Name(), os.O_RDWR, 0644)
+	f, err := vl.fs.Open(vl.path, os.O_RDWR, 0644)
 	if err != nil {
 		return err
 	}

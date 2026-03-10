@@ -36,12 +36,14 @@ func newBtree(f *dbFile, pageSize int) *btree {
 
 // get returns the value for key, or nil if not found.
 // Uses mmap for zero-alloc, zero-syscall page access on the read path.
+// Falls back to pread when mmap is unavailable (e.g. FaultFS).
 func (t *btree) get(key []byte, vl *valueLog) []byte {
 	pgid := t.root
 	for {
 		raw := t.file.readPageRaw(pgid)
 		if raw == nil {
-			panic(fmt.Sprintf("talon: get: page %d beyond mmap", pgid))
+			// No mmap — fall back to allocating read path.
+			return t.getSlow(key, vl, pgid)
 		}
 
 		flags := binary.LittleEndian.Uint16(raw[0:2])
@@ -57,6 +59,27 @@ func (t *btree) get(key []byte, vl *valueLog) []byte {
 			panic(fmt.Sprintf("talon: get: unexpected page type %d at page %d", flags, pgid))
 		}
 		return searchLeafRaw(cellData, count, key, vl)
+	}
+}
+
+// getSlow is the allocating fallback for get when mmap is unavailable.
+func (t *btree) getSlow(key []byte, vl *valueLog, pgid pageID) []byte {
+	for {
+		p := t.readPage(pgid)
+		if p.isInternal() {
+			pgid = t.searchInternal(p, key)
+			continue
+		}
+		cell, found := t.searchLeaf(p, key)
+		if !found {
+			return nil
+		}
+		if cell.isVlog {
+			return vl.read(cell.vlogOff, cell.vlogLen)
+		}
+		val := make([]byte, len(cell.value))
+		copy(val, cell.value)
+		return val
 	}
 }
 
@@ -170,17 +193,21 @@ func (t *btree) insert(key, value []byte, isVlog bool, vlogOff uint64, vlogLen u
 
 	// Walk down using zero-alloc mmap traversal, recording only page IDs.
 	// Internal pages are read-only during the common case (no split needed).
+	// Falls back to allocating path when mmap is unavailable.
 	var rawPath [maxTreeDepth]struct {
 		id    pageID
 		index int
 	}
 	depth := 0
 	pgid := t.root
+	usedMmap := true
 
 	for {
 		raw := t.file.readPageRaw(pgid)
 		if raw == nil {
-			panic(fmt.Sprintf("talon: insert: page %d beyond mmap", pgid))
+			// No mmap — fall back to allocating path for remaining traversal.
+			usedMmap = false
+			break
 		}
 
 		flags := binary.LittleEndian.Uint16(raw[0:2])
@@ -199,6 +226,11 @@ func (t *btree) insert(key, value []byte, isVlog bool, vlogOff uint64, vlogLen u
 		rawPath[depth].index = idx
 		depth++
 		pgid = child
+	}
+
+	if !usedMmap {
+		t.insertSlow(key, value, isVlog, vlogOff, vlogLen, rawPath[:depth], depth, pgid)
+		return
 	}
 
 	if depth == 0 || depth > maxTreeDepth {
@@ -225,6 +257,50 @@ func (t *btree) insert(key, value []byte, isVlog bool, vlogOff uint64, vlogLen u
 		}
 	}
 	path[depth-1] = pathEntry{page: leaf, index: -1}
+	t.splitUpward(path[:depth])
+}
+
+// insertSlow is the allocating fallback for insert when mmap is unavailable.
+// partialPath contains any internal nodes already traversed via mmap before it
+// became unavailable; pgid is where to resume the allocating walk.
+func (t *btree) insertSlow(key, value []byte, isVlog bool, vlogOff uint64, vlogLen uint32,
+	partialPath []struct{ id pageID; index int }, partialDepth int, pgid pageID) {
+
+	var path [maxTreeDepth]pathEntry
+	depth := 0
+
+	// Convert any partial mmap path entries to decoded pages.
+	for i := 0; i < partialDepth; i++ {
+		path[i] = pathEntry{
+			page:  t.readPage(partialPath[i].id),
+			index: partialPath[i].index,
+		}
+		depth++
+	}
+
+	// Continue walking with allocating reads.
+	for {
+		p := t.readPage(pgid)
+		if p.isLeaf() {
+			path[depth] = pathEntry{page: p, index: -1}
+			depth++
+			break
+		}
+		idx, child := t.searchInternalIdx(p, key)
+		path[depth] = pathEntry{page: p, index: idx}
+		depth++
+		pgid = child
+	}
+
+	leaf := path[depth-1].page
+	t.insertIntoLeaf(leaf, key, value, isVlog, vlogOff, vlogLen)
+
+	if t.pageUsed(leaf) <= t.pageSize-pageHeaderSize {
+		leaf.dirty = true
+		t.writePage(leaf)
+		return
+	}
+
 	t.splitUpward(path[:depth])
 }
 

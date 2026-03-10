@@ -11,16 +11,18 @@ import (
 // at offset pageID * pageSize. The file grows in chunks to amortize
 // ftruncate syscalls.
 type dbFile struct {
-	f         *os.File
+	fs        FS
+	path      string
+	f         File
 	pageSize  int
 	growBytes int64
 	fileSize  int64
-	meta      *meta   // current committed meta
-	data      []byte  // mmap'd read-only view of the file
+	meta      *meta  // current committed meta
+	data      []byte // mmap'd read-only view of the file (nil if unavailable)
 }
 
-func openDBFile(path string, pageSize int, growBytes int64) (*dbFile, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+func openDBFile(fs FS, path string, pageSize int, growBytes int64) (*dbFile, error) {
+	f, err := fs.Open(path, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
 		return nil, err
 	}
@@ -32,9 +34,11 @@ func openDBFile(path string, pageSize int, growBytes int64) (*dbFile, error) {
 	}
 
 	df := &dbFile{
+		fs:        fs,
+		path:      path,
 		f:         f,
 		pageSize:  pageSize,
-		growBytes:  growBytes,
+		growBytes: growBytes,
 		fileSize:  info.Size(),
 	}
 
@@ -60,11 +64,17 @@ func openDBFile(path string, pageSize int, growBytes int64) (*dbFile, error) {
 }
 
 // mmapFile establishes a read-only mmap of the tree file.
+// Only works when the underlying file is *os.File; otherwise a no-op
+// and reads fall back to ReadAt.
 func (df *dbFile) mmapFile() error {
 	if df.fileSize == 0 {
 		return nil
 	}
-	data, err := syscall.Mmap(int(df.f.Fd()), 0, int(df.fileSize), syscall.PROT_READ, syscall.MAP_SHARED)
+	osFile, ok := df.f.(*os.File)
+	if !ok {
+		return nil // non-OS file (e.g. FaultFS), skip mmap
+	}
+	data, err := syscall.Mmap(int(osFile.Fd()), 0, int(df.fileSize), syscall.PROT_READ, syscall.MAP_SHARED)
 	if err != nil {
 		return fmt.Errorf("mmap(%d bytes): %w", df.fileSize, err)
 	}
@@ -87,8 +97,12 @@ func (df *dbFile) remapFile() error {
 }
 
 // readPageRaw returns a read-only slice of raw page bytes from the mmap.
-// Zero allocations, zero syscalls. Returns nil if page is out of range.
+// Zero allocations, zero syscalls. Returns nil if mmap is unavailable
+// or page is out of range.
 func (df *dbFile) readPageRaw(id pageID) []byte {
+	if df.data == nil {
+		return nil
+	}
 	offset := int64(id) * int64(df.pageSize)
 	end := offset + int64(df.pageSize)
 	if end > int64(len(df.data)) {
@@ -256,30 +270,31 @@ func (df *dbFile) copyTo(dst string) error {
 		return fmt.Errorf("sync before copy: %w", err)
 	}
 
-	src, err := os.Open(df.f.Name())
+	// Open source for reading (separate handle to avoid seek conflicts).
+	src, err := df.fs.Open(df.path, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
 
 	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	out, err := df.fs.Open(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return err
 	}
 
 	// Only copy up to pageCount * pageSize (not the pre-allocated tail).
 	activeSize := int64(df.meta.pageCount) * int64(df.pageSize)
-	if _, err := io.CopyN(out, src, activeSize); err != nil {
+	if err := copyFileN(out, src, activeSize); err != nil {
 		out.Close()
-		os.Remove(tmp)
+		df.fs.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
+		df.fs.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	return df.fs.Rename(tmp, dst)
 }
 
 // restoreFrom replaces the tree file with the snapshot at src path.
@@ -287,32 +302,38 @@ func (df *dbFile) restoreFrom(src string) error {
 	df.munmapFile()
 	df.f.Close()
 
-	in, err := os.Open(src)
+	in, err := df.fs.Open(src, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	inInfo, err := in.Stat()
+	if err != nil {
+		in.Close()
+		return err
+	}
+	inSize := inInfo.Size()
 
-	tmp := df.f.Name() + ".tmp"
-	out, err := os.Create(tmp)
+	tmp := df.path + ".tmp"
+	out, err := df.fs.Open(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
+		in.Close()
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if err := copyFileAll(out, in, inSize); err != nil {
 		out.Close()
-		os.Remove(tmp)
+		in.Close()
+		df.fs.Remove(tmp)
 		return err
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, df.f.Name()); err != nil {
+	out.Close()
+	in.Close()
+
+	if err := df.fs.Rename(tmp, df.path); err != nil {
 		return err
 	}
 
 	// Reopen.
-	f, err := os.OpenFile(df.f.Name(), os.O_RDWR, 0644)
+	f, err := df.fs.Open(df.path, os.O_RDWR, 0644)
 	if err != nil {
 		return err
 	}

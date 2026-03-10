@@ -10,7 +10,6 @@ package talon
 
 import (
 	"fmt"
-	"os"
 	"sync"
 )
 
@@ -44,9 +43,16 @@ type Options struct {
 	// CheckInvariants enables full B+ tree invariant checking after every
 	// Batch.Commit. Expensive — use only in testing and simulation.
 	CheckInvariants bool
+
+	// FS is the virtual filesystem for all I/O operations.
+	// Default: DefaultFS (wraps os.*). Set to a FaultFS for simulation.
+	FS FS
 }
 
 func (o *Options) setDefaults() {
+	if o.FS == nil {
+		o.FS = DefaultFS{}
+	}
 	if o.PageSize == 0 {
 		o.PageSize = 4096
 	}
@@ -70,12 +76,12 @@ func Open(path string, opts *Options) (*DB, error) {
 		return nil, fmt.Errorf("talon: page size must be a power of 2 >= 4096, got %d", o.PageSize)
 	}
 
-	f, err := openDBFile(path, o.PageSize, o.GrowBytes)
+	f, err := openDBFile(o.FS, path, o.PageSize, o.GrowBytes)
 	if err != nil {
 		return nil, fmt.Errorf("talon: open db file: %w", err)
 	}
 
-	vl, err := openValueLog(path + ".vlog")
+	vl, err := openValueLog(o.FS, path+".vlog")
 	if err != nil {
 		f.close()
 		return nil, fmt.Errorf("talon: open value log: %w", err)
@@ -116,7 +122,7 @@ func (db *DB) Checkpoint(dir string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := db.opts.FS.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("talon: checkpoint mkdir: %w", err)
 	}
 
