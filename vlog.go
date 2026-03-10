@@ -70,8 +70,12 @@ func openValueLog(fs FS, path string) (*valueLog, error) {
 
 // append writes data to the value log and returns the offset and length.
 func (vl *valueLog) append(data []byte) (offset uint64, length uint32) {
-	assert(len(data) > 0, "vlog: cannot append empty value")
-	assert(len(data) <= maxVlogEntry, "vlog: value too large: %d > %d", len(data), maxVlogEntry)
+	if len(data) == 0 {
+		panic("talon: vlog: cannot append empty value")
+	}
+	if len(data) > maxVlogEntry {
+		panic(fmt.Sprintf("talon: vlog: value too large: %d > %d", len(data), maxVlogEntry))
+	}
 
 	// Write [len:4][data...].
 	entry := make([]byte, 4+len(data))
@@ -80,7 +84,9 @@ func (vl *valueLog) append(data []byte) (offset uint64, length uint32) {
 
 	writeOffset := vl.size
 	_, err := vl.f.WriteAt(entry, writeOffset)
-	assert(err == nil, "vlog append failed: %v", err)
+	if err != nil {
+		panic(fmt.Sprintf("talon: vlog append failed: %v", err))
+	}
 
 	vl.size += int64(len(entry))
 	return uint64(writeOffset), uint32(len(data))
@@ -88,17 +94,21 @@ func (vl *valueLog) append(data []byte) (offset uint64, length uint32) {
 
 // read returns the value at the given offset.
 func (vl *valueLog) read(offset uint64, length uint32) []byte {
-	assert(int64(offset)+int64(4+length) <= vl.size,
-		"vlog read past end: offset=%d len=%d size=%d", offset, length, vl.size)
+	if int64(offset)+int64(4+length) > vl.size {
+		panic(fmt.Sprintf("talon: vlog read past end: offset=%d len=%d size=%d", offset, length, vl.size))
+	}
 
 	// Read [len:4][data...].
 	entry := make([]byte, 4+length)
 	_, err := vl.f.ReadAt(entry, int64(offset))
-	assert(err == nil, "vlog read failed: offset=%d err=%v", offset, err)
+	if err != nil {
+		panic(fmt.Sprintf("talon: vlog read failed: offset=%d err=%v", offset, err))
+	}
 
 	storedLen := binary.LittleEndian.Uint32(entry[0:4])
-	assert(storedLen == length,
-		"vlog length mismatch: stored=%d expected=%d offset=%d", storedLen, length, offset)
+	if storedLen != length {
+		panic(fmt.Sprintf("talon: vlog length mismatch: stored=%d expected=%d offset=%d", storedLen, length, offset))
+	}
 
 	return entry[4 : 4+length]
 }

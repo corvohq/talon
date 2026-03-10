@@ -2,6 +2,7 @@ package talon
 
 import (
 	"bytes"
+	"fmt"
 	"sort"
 )
 
@@ -32,7 +33,9 @@ type keyRange struct {
 // Get returns the value for key. Checks the batch buffer first,
 // then falls through to the underlying tree.
 func (b *Batch) Get(key []byte) []byte {
-	assert(!b.committed, "batch: Get called after Commit")
+	if b.committed {
+		panic("talon: batch: Get called after Commit")
+	}
 
 	// Check delete ranges first.
 	for _, r := range b.deleteRanges {
@@ -66,19 +69,34 @@ func (b *Batch) Get(key []byte) []byte {
 
 // Set adds a key-value pair to the batch buffer.
 func (b *Batch) Set(key, value []byte) {
-	assert(!b.committed, "batch: Set called after Commit")
-	assert(len(key) > 0, "batch: empty key")
-	assert(len(key) <= maxKeySize, "batch: key too large: %d", len(key))
+	if b.committed {
+		panic("talon: batch: Set called after Commit")
+	}
+	if len(key) == 0 {
+		panic("talon: batch: empty key")
+	}
+	if len(key) > maxKeySize {
+		panic(fmt.Sprintf("talon: batch: key too large: %d", len(key)))
+	}
+
+	// Normalize nil to empty: nil value is the delete sentinel in mutations,
+	// so Set must always store a non-nil value to distinguish from Delete.
+	v := copyBytes(value)
+	if v == nil {
+		v = []byte{}
+	}
 
 	b.writes = append(b.writes, mutation{
 		key:   copyBytes(key),
-		value: copyBytes(value),
+		value: v,
 	})
 }
 
 // Delete marks a key for deletion in the batch buffer.
 func (b *Batch) Delete(key []byte) {
-	assert(!b.committed, "batch: Delete called after Commit")
+	if b.committed {
+		panic("talon: batch: Delete called after Commit")
+	}
 	b.writes = append(b.writes, mutation{
 		key:   copyBytes(key),
 		value: nil, // nil = delete
@@ -87,7 +105,9 @@ func (b *Batch) Delete(key []byte) {
 
 // DeleteRange marks all keys in [start, end) for deletion.
 func (b *Batch) DeleteRange(start, end []byte) {
-	assert(!b.committed, "batch: DeleteRange called after Commit")
+	if b.committed {
+		panic("talon: batch: DeleteRange called after Commit")
+	}
 	b.deleteRanges = append(b.deleteRanges, keyRange{
 		start: copyBytes(start),
 		end:   copyBytes(end),
@@ -97,25 +117,37 @@ func (b *Batch) DeleteRange(start, end []byte) {
 // NewIter returns a merge iterator over the batch buffer and the underlying tree.
 // The iterator sees buffered writes and respects buffered deletes.
 func (b *Batch) NewIter(lower, upper []byte) *Iterator {
-	assert(!b.committed, "batch: NewIter called after Commit")
+	if b.committed {
+		panic("talon: batch: NewIter called after Commit")
+	}
 	return newMergeIterator(b, lower, upper)
 }
 
 // Commit applies all buffered mutations to the tree atomically.
 // After Commit, the batch must not be used.
+// If the DB has been closed, Commit silently returns (safe for background goroutines).
 func (b *Batch) Commit() {
-	assert(!b.committed, "batch: double Commit")
+	if b.committed {
+		panic("talon: batch: double Commit")
+	}
 	b.committed = true
 
 	if len(b.writes) == 0 && len(b.deleteRanges) == 0 {
 		return
 	}
 
-	assert(len(b.writes) <= maxBatchSize,
-		"batch: too many mutations: %d > %d", len(b.writes), maxBatchSize)
+	if b.db.closed.Load() {
+		return
+	}
+
+	if len(b.writes) > maxBatchSize {
+		panic(fmt.Sprintf("talon: batch: too many mutations: %d > %d", len(b.writes), maxBatchSize))
+	}
 
 	// Sort writes by key for sequential tree access.
-	sort.Slice(b.writes, func(i, j int) bool {
+	// SliceStable preserves insertion order for equal keys so that
+	// the last write per key wins during deduplication.
+	sort.SliceStable(b.writes, func(i, j int) bool {
 		return bytes.Compare(b.writes[i].key, b.writes[j].key) < 0
 	})
 
@@ -209,7 +241,7 @@ func newMergeIterator(b *Batch, lower, upper []byte) *Iterator {
 		}
 		sorted = append(sorted, m)
 	}
-	sort.Slice(sorted, func(i, j int) bool {
+	sort.SliceStable(sorted, func(i, j int) bool {
 		return bytes.Compare(sorted[i].key, sorted[j].key) < 0
 	})
 	// Dedup: last write wins.

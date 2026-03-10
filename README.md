@@ -11,7 +11,7 @@ General-purpose storage engines (Pebble, bbolt, BadgerDB) carry complexity that'
 - **No MVCC** — The FSM is single-threaded. One writer, multiple readers via `sync.RWMutex`.
 - **No bloom filters** — Point reads go straight to the leaf via the tree index.
 
-The result is ~2900 lines of Go with zero dependencies. The entire read path is zero-alloc through mmap. Writes do 12 allocations per insert.
+The result is ~2700 lines of Go with zero dependencies. The entire read path is zero-alloc through mmap. Writes do 12 allocations per insert.
 
 ## Benchmarks
 
@@ -22,9 +22,9 @@ goos: linux
 goarch: amd64
 cpu: 11th Gen Intel(R) Core(TM) i7-11850H @ 2.50GHz
 
-BenchmarkInsert-16            8,472 ns/op    17,033 B/op    12 allocs/op    ~118K ops/sec
-BenchmarkBatchInsert100-16   76,148 ns/op    81,179 B/op   623 allocs/op   ~1.3M keys/sec
-BenchmarkGet-16                 863 ns/op        40 B/op     2 allocs/op   ~1.2M ops/sec
+BenchmarkInsert-16           11,897 ns/op    17,035 B/op    12 allocs/op     ~84K ops/sec
+BenchmarkBatchInsert100-16   83,217 ns/op    83,873 B/op   624 allocs/op   ~1.2M keys/sec
+BenchmarkGet-16                 852 ns/op        40 B/op     2 allocs/op   ~1.2M ops/sec
 ```
 
 - **Single insert**: full Batch lifecycle — Set, sort, deduplicate, tree walk, leaf decode, insert, encode, page write, meta write

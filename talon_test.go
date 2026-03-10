@@ -109,6 +109,31 @@ func TestBatchDeleteRangeOverride(t *testing.T) {
 	b2.Close()
 }
 
+func TestBatchMultiWriteSameKeyCommit(t *testing.T) {
+	db := tempDB(t)
+
+	// Simulate the batch counter pattern: read-modify-write the same key
+	// multiple times within a single batch, interspersed with writes to
+	// other keys (like job headers, pending keys, etc.). The committed
+	// value must be the last write, not an arbitrary earlier one.
+	//
+	// This catches unstable sort in Commit() dedup — when same-key
+	// mutations are scattered among other writes, an unstable sort can
+	// reorder them, causing dedup to keep a stale value.
+	b := db.NewBatch()
+	for i := 0; i < 4; i++ {
+		b.Set([]byte(fmt.Sprintf("job-%d", i)), []byte(fmt.Sprintf("data-%d", i)))
+		b.Set([]byte("counter"), []byte(fmt.Sprintf("%d", i+1)))
+	}
+	b.Commit()
+	db.CheckInvariants()
+
+	v := db.Get([]byte("counter"))
+	if !bytes.Equal(v, []byte("4")) {
+		t.Fatalf("expected last write %q, got %q", "4", v)
+	}
+}
+
 func TestDelete(t *testing.T) {
 	db := tempDB(t)
 
@@ -228,6 +253,30 @@ func TestMergeIterator(t *testing.T) {
 			t.Fatalf("at %d: expected %q, got %q", i, expected[i], result[i])
 		}
 	}
+}
+
+func TestMergeIteratorLastWriteWins(t *testing.T) {
+	db := tempDB(t)
+
+	// Same pattern as the Commit unstable-sort bug, but via iterator.
+	// Interleave same-key writes with other keys so unstable sort could
+	// reorder the same-key mutations.
+	b := db.NewBatch()
+	for i := 0; i < 4; i++ {
+		b.Set([]byte(fmt.Sprintf("job-%d", i)), []byte(fmt.Sprintf("data-%d", i)))
+		b.Set([]byte("counter"), []byte(fmt.Sprintf("%d", i+1)))
+	}
+
+	// Iterator should see counter=4 (last write), not an earlier value.
+	iter := b.NewIter([]byte("counter"), []byte("counterz"))
+	if !iter.First() {
+		t.Fatal("expected counter in iterator")
+	}
+	if !bytes.Equal(iter.Value(), []byte("4")) {
+		t.Fatalf("iterator: expected counter=%q, got %q", "4", iter.Value())
+	}
+	iter.Close()
+	b.Close()
 }
 
 func TestSplitLeaf(t *testing.T) {

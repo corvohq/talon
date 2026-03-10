@@ -381,11 +381,16 @@ func (t *btree) bulkInsert(mutations []mutation) {
 		leaf := path[depth-1].page
 		cells := t.parseLeafCellsMut(leaf)
 
-		// Determine upper bound for this leaf from parent separator.
+		// Determine upper bound for this leaf from ALL ancestors.
+		// Walking only the direct parent is wrong: when the leaf is the
+		// rightmost child of a non-root internal node, the direct parent's
+		// key is nil but a higher ancestor provides the real bound.
 		var leafUpper []byte
-		if depth >= 2 {
-			parentCells := t.parseInternalCells(path[depth-2].page)
-			leafUpper = parentCells[path[depth-2].index].key
+		for d := 0; d < depth-1; d++ {
+			ancestorCells := t.parseInternalCells(path[d].page)
+			if upperKey := ancestorCells[path[d].index].key; upperKey != nil {
+				leafUpper = upperKey // bounds only tighten going down
+			}
 		}
 
 		// Track max cell size and total bytes for split-safe budget.
@@ -630,6 +635,7 @@ func (t *btree) splitUpward(path []pathEntry) {
 			parent.dirty = true
 			// Don't write parent here — loop will handle it at level i-1.
 		}
+
 	}
 }
 
@@ -983,3 +989,4 @@ func (it *treeIterator) Close() {
 	it.page = nil
 	it.cells = nil
 }
+

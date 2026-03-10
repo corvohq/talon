@@ -11,6 +11,7 @@ package talon
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // DB is a persistent sorted key-value store backed by a B+ tree on disk.
@@ -19,11 +20,12 @@ import (
 // readers (via Get and read-only iterators) are supported. The write path
 // holds an exclusive lock; readers hold a shared lock.
 type DB struct {
-	mu   sync.RWMutex
-	tree *btree
-	file *dbFile
-	vlog *valueLog
-	opts Options
+	mu     sync.RWMutex
+	tree   *btree
+	file   *dbFile
+	vlog   *valueLog
+	opts   Options
+	closed atomic.Bool
 }
 
 // Options configures a DB instance.
@@ -99,7 +101,11 @@ func Open(path string, opts *Options) (*DB, error) {
 
 // Get returns the value for key, or nil if not found.
 // Safe for concurrent use with other Gets and with Batch.Commit.
+// Returns nil if the DB has been closed.
 func (db *DB) Get(key []byte) []byte {
+	if db.closed.Load() {
+		return nil
+	}
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	return db.tree.get(key, db.vlog)
@@ -154,8 +160,9 @@ func (db *DB) Restore(dir string) error {
 	return nil
 }
 
-// Close closes the database files.
+// Close closes the database files. Subsequent Commits are silently ignored.
 func (db *DB) Close() error {
+	db.closed.Store(true)
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
