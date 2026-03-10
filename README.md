@@ -15,21 +15,23 @@ The result is ~2700 lines of Go with zero dependencies. The entire read path is 
 
 ## Benchmarks
 
-Apple M4 Pro, Go 1.23, macOS. 10 runs, median:
+11th Gen Intel i7-11850H, Go 1.23, Linux. 3 runs, median:
 
 ```
-goos: darwin
-goarch: arm64
-cpu: Apple M4 Pro
+goos: linux
+goarch: amd64
+cpu: 11th Gen Intel(R) Core(TM) i7-11850H @ 2.50GHz
 
-BenchmarkInsert-14            4,498 ns/op    17,043 B/op    12 allocs/op    ~222K ops/sec
-BenchmarkBatchInsert100-14   33,585 ns/op    88,704 B/op   626 allocs/op   ~3.0M keys/sec
-BenchmarkGet-14                 377 ns/op        40 B/op     2 allocs/op   ~2.7M ops/sec
+BenchmarkInsert-16            9,501 ns/op    17,119 B/op    13 allocs/op    ~105K ops/sec
+BenchmarkBatchInsert100-16   70,503 ns/op    73,700 B/op   619 allocs/op   ~1.4M keys/sec
+BenchmarkGet-16                 882 ns/op        40 B/op     2 allocs/op   ~1.1M ops/sec
+BenchmarkIterator-16          4,831 ns/op     5,652 B/op    11 allocs/op    ~48 ns/key
 ```
 
 - **Single insert**: full Batch lifecycle — Set, sort, deduplicate, tree walk, leaf decode, insert, encode, page write, meta write
-- **Batch insert (100 keys)**: amortizes tree walk and meta write; groups mutations by leaf page — parse once, encode once per leaf
+- **Batch insert (100 keys)**: amortizes tree walk and meta write; groups mutations by leaf page via mmap — parse once, encode once per leaf
 - **Get**: zero-alloc mmap path with binary search on raw leaf bytes; the 2 allocs are the returned value copy and `fmt.Sprintf` in the benchmark harness
+- **Iterator (100 keys)**: zero-copy mmap iterator over committed data; reads keys and values directly from mmap'd leaf pages without copying
 
 ## How it works
 
@@ -82,17 +84,23 @@ The only allocation is the returned value copy (to avoid aliasing mmap'd memory)
 
 ### Write path
 
-`Batch.Commit` applies all mutations atomically:
+`Batch` buffers mutations in memory. `Commit` applies them atomically:
 
-1. Sort and deduplicate mutations (last write wins)
+1. Sort and deduplicate mutations (cached — shared with `Get` and `NewIter`)
 2. Route large values to the value log
 3. **Single mutation fast path**: walk tree via raw mmap (zero-alloc traversal), only decode the target leaf page, insert, encode, write
-4. **Bulk path**: group sorted mutations by leaf page — parse each leaf once, apply all mutations, encode once, write once
+4. **Bulk path**: walk internal nodes via mmap (`searchInternalRawIdx`), compute leaf bounds from raw bytes (`rawInternalCellKey`), only decode leaf pages. Group sorted mutations by leaf — parse once, encode once, write once. Parent pages decoded lazily only if a split propagates up.
 5. Split overflowing pages upward (deferred parent writes prevent writing pages that will immediately overflow)
 6. Write meta page to alternate slot with incremented `txID`
 
+Batch read-your-writes:
+- `Get` uses O(log n) binary search on cached sorted mutations, falls through to tree
+- `NewIter` on a clean batch (no writes) goes directly to the zero-copy tree iterator
+- `NewIter` on a dirty batch slices the cached sorted mutations by range bounds (no re-sort)
+
 Write-path optimizations:
 - Tree walk uses `readPageRaw` (mmap) instead of allocating `*page` structs for internal nodes
+- Ancestor bounds computed from raw mmap bytes — no `parseInternalCells` allocation
 - Reusable encode buffer (`encodeBuf`) eliminates per-write page encoding allocations
 - Reusable `[]leafCell` slice (`parseLeafCellsMut`) for write-path cell parsing
 - `decodePage` aliases the read buffer instead of copying `cellData`

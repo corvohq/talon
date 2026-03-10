@@ -15,6 +15,11 @@ type Batch struct {
 	writes       []mutation
 	deleteRanges []keyRange
 	committed    bool
+
+	// Cached sorted+deduped writes. Built lazily on first NewIter/Get,
+	// invalidated on Set/Delete/DeleteRange.
+	sorted      []mutation
+	sortedValid bool
 }
 
 type mutation struct {
@@ -30,6 +35,44 @@ type keyRange struct {
 	end   []byte
 }
 
+// ensureSorted builds the sorted+deduped cache if it's stale.
+func (b *Batch) ensureSorted() {
+	if b.sortedValid {
+		return
+	}
+	// Copy, sort, dedup.
+	b.sorted = make([]mutation, len(b.writes))
+	copy(b.sorted, b.writes)
+	sort.SliceStable(b.sorted, func(i, j int) bool {
+		return bytes.Compare(b.sorted[i].key, b.sorted[j].key) < 0
+	})
+	deduped := b.sorted[:0]
+	for i, m := range b.sorted {
+		if i > 0 && bytes.Equal(b.sorted[i-1].key, m.key) {
+			deduped[len(deduped)-1] = m
+		} else {
+			deduped = append(deduped, m)
+		}
+	}
+	b.sorted = deduped
+	b.sortedValid = true
+}
+
+// sortedSearch returns the index of key in the sorted cache using binary search.
+// Returns the index where key would be inserted if not found.
+func (b *Batch) sortedSearch(key []byte) int {
+	lo, hi := 0, len(b.sorted)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if bytes.Compare(b.sorted[mid].key, key) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 // Get returns the value for key. Checks the batch buffer first,
 // then falls through to the underlying tree.
 func (b *Batch) Get(key []byte) []byte {
@@ -40,26 +83,30 @@ func (b *Batch) Get(key []byte) []byte {
 	// Check delete ranges first.
 	for _, r := range b.deleteRanges {
 		if bytes.Compare(key, r.start) >= 0 && bytes.Compare(key, r.end) < 0 {
-			// Check if there's a subsequent write that overrides the delete range.
-			for i := len(b.writes) - 1; i >= 0; i-- {
-				if bytes.Equal(b.writes[i].key, key) {
-					if b.writes[i].value == nil {
-						return nil // explicitly deleted after range delete
+			// Check if there's a write that overrides the delete range.
+			if len(b.writes) > 0 {
+				b.ensureSorted()
+				idx := b.sortedSearch(key)
+				if idx < len(b.sorted) && bytes.Equal(b.sorted[idx].key, key) {
+					if b.sorted[idx].value == nil {
+						return nil // explicitly deleted
 					}
-					return copyBytes(b.writes[i].value)
+					return b.sorted[idx].value
 				}
 			}
 			return nil // deleted by range
 		}
 	}
 
-	// Check writes buffer (last write wins).
-	for i := len(b.writes) - 1; i >= 0; i-- {
-		if bytes.Equal(b.writes[i].key, key) {
-			if b.writes[i].value == nil {
+	// Check sorted writes buffer (O(log n) binary search).
+	if len(b.writes) > 0 {
+		b.ensureSorted()
+		idx := b.sortedSearch(key)
+		if idx < len(b.sorted) && bytes.Equal(b.sorted[idx].key, key) {
+			if b.sorted[idx].value == nil {
 				return nil // deleted
 			}
-			return copyBytes(b.writes[i].value)
+			return b.sorted[idx].value
 		}
 	}
 
@@ -90,6 +137,7 @@ func (b *Batch) Set(key, value []byte) {
 		key:   copyBytes(key),
 		value: v,
 	})
+	b.sortedValid = false
 }
 
 // Delete marks a key for deletion in the batch buffer.
@@ -101,6 +149,7 @@ func (b *Batch) Delete(key []byte) {
 		key:   copyBytes(key),
 		value: nil, // nil = delete
 	})
+	b.sortedValid = false
 }
 
 // DeleteRange marks all keys in [start, end) for deletion.
@@ -112,6 +161,7 @@ func (b *Batch) DeleteRange(start, end []byte) {
 		start: copyBytes(start),
 		end:   copyBytes(end),
 	})
+	b.sortedValid = false
 }
 
 // NewIter returns an iterator over the batch buffer merged with the underlying
@@ -149,23 +199,9 @@ func (b *Batch) Commit() {
 		panic(fmt.Sprintf("talon: batch: too many mutations: %d > %d", len(b.writes), maxBatchSize))
 	}
 
-	// Sort writes by key for sequential tree access.
-	// SliceStable preserves insertion order for equal keys so that
-	// the last write per key wins during deduplication.
-	sort.SliceStable(b.writes, func(i, j int) bool {
-		return bytes.Compare(b.writes[i].key, b.writes[j].key) < 0
-	})
-
-	// Deduplicate: last write per key wins.
-	deduped := b.writes[:0]
-	for i, m := range b.writes {
-		if i > 0 && bytes.Equal(b.writes[i-1].key, m.key) {
-			deduped[len(deduped)-1] = m // overwrite previous
-		} else {
-			deduped = append(deduped, m)
-		}
-	}
-	b.writes = deduped
+	// Use cached sorted+deduped writes (may already be built by prior Get/NewIter).
+	b.ensureSorted()
+	b.writes = b.sorted
 
 	db := b.db
 	db.mu.Lock()
@@ -213,6 +249,8 @@ func (b *Batch) Commit() {
 func (b *Batch) Close() {
 	b.writes = nil
 	b.deleteRanges = nil
+	b.sorted = nil
+	b.sortedValid = false
 	b.committed = true
 }
 
@@ -251,29 +289,19 @@ func newTreeOnlyIterator(b *Batch, lower, upper []byte) *Iterator {
 }
 
 func newMergeIterator(b *Batch, lower, upper []byte) *Iterator {
-	// Extract and sort relevant batch mutations for the range.
-	sorted := make([]mutation, 0)
-	for _, m := range b.writes {
-		if lower != nil && bytes.Compare(m.key, lower) < 0 {
-			continue
-		}
-		if upper != nil && bytes.Compare(m.key, upper) >= 0 {
-			continue
-		}
-		sorted = append(sorted, m)
+	// Use cached sorted+deduped writes, sliced to [lower, upper).
+	b.ensureSorted()
+
+	// Binary search for the range bounds within the sorted cache.
+	start := 0
+	if lower != nil {
+		start = b.sortedSearch(lower)
 	}
-	sort.SliceStable(sorted, func(i, j int) bool {
-		return bytes.Compare(sorted[i].key, sorted[j].key) < 0
-	})
-	// Dedup: last write wins.
-	deduped := sorted[:0]
-	for i, m := range sorted {
-		if i > 0 && bytes.Equal(sorted[i-1].key, m.key) {
-			deduped[len(deduped)-1] = m
-		} else {
-			deduped = append(deduped, m)
-		}
+	end := len(b.sorted)
+	if upper != nil {
+		end = b.sortedSearch(upper)
 	}
+	rangeSlice := b.sorted[start:end]
 
 	b.db.mu.RLock() // held for iterator lifetime
 	treeIter := b.db.tree.newIterator(lower, upper)
@@ -282,7 +310,7 @@ func newMergeIterator(b *Batch, lower, upper []byte) *Iterator {
 	return &Iterator{
 		batch:    b,
 		treeIter: treeIter,
-		sorted:   deduped,
+		sorted:   rangeSlice,
 		lower:    lower,
 		upper:    upper,
 	}
