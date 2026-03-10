@@ -91,7 +91,7 @@ func (b *Batch) Get(key []byte) []byte {
 					if b.sorted[idx].value == nil {
 						return nil // explicitly deleted
 					}
-					return b.sorted[idx].value
+					return copyBytes(b.sorted[idx].value)
 				}
 			}
 			return nil // deleted by range
@@ -106,7 +106,7 @@ func (b *Batch) Get(key []byte) []byte {
 			if b.sorted[idx].value == nil {
 				return nil // deleted
 			}
-			return b.sorted[idx].value
+			return copyBytes(b.sorted[idx].value)
 		}
 	}
 
