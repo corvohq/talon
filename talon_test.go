@@ -942,6 +942,48 @@ func TestSplitLeafVariableSizes(t *testing.T) {
 	}
 }
 
+// TestBulkUpdateGrowingValues exercises the bulkInsert budget check for updates.
+// When many existing cells are updated with larger values in a single batch,
+// the leaf can exceed page capacity. The budget check must trigger a split.
+func TestBulkUpdateGrowingValues(t *testing.T) {
+	db := tempDB(t)
+
+	// Insert many small values into the same leaf range.
+	b := db.NewBatch()
+	for i := 0; i < 50; i++ {
+		key := fmt.Appendf(nil, "key-%03d", i)
+		b.Set(key, []byte("x")) // 1-byte values
+	}
+	b.Commit()
+
+	// Now update them all with much larger values in a single batch.
+	// This triggers the update budget overflow -> split path.
+	b = db.NewBatch()
+	for i := 0; i < 50; i++ {
+		key := fmt.Appendf(nil, "key-%03d", i)
+		val := make([]byte, 200) // 200-byte values: 50 * ~210 = ~10500 bytes >> 4080 capacity
+		for j := range val {
+			val[j] = byte(i)
+		}
+		b.Set(key, val)
+	}
+	b.Commit() // must not panic
+
+	db.CheckInvariants()
+
+	// Verify all values are correct.
+	for i := 0; i < 50; i++ {
+		key := fmt.Appendf(nil, "key-%03d", i)
+		v := db.Get(key)
+		if len(v) != 200 {
+			t.Fatalf("key %s: expected 200 bytes, got %d", key, len(v))
+		}
+		if v[0] != byte(i) {
+			t.Fatalf("key %s: expected fill byte %d, got %d", key, i, v[0])
+		}
+	}
+}
+
 // Temporarily skip this test (used for manual profiling).
 func TestCleanupTempFiles(t *testing.T) {
 	// Verify temp dirs are cleaned up.

@@ -75,6 +75,12 @@ func (b *Batch) sortedSearch(key []byte) int {
 
 // Get returns the value for key. Checks the batch buffer first,
 // then falls through to the underlying tree.
+//
+// Uses a reverse linear scan (not the sorted cache) because Get is
+// frequently interleaved with Set in apply pipelines. Re-sorting after
+// every Set would be O(n² log n); the reverse scan is O(k) where k is
+// the distance to the last write of this key (typically 1-2 for
+// read-modify-write patterns).
 func (b *Batch) Get(key []byte) []byte {
 	if b.committed {
 		panic("talon: batch: Get called after Commit")
@@ -83,30 +89,26 @@ func (b *Batch) Get(key []byte) []byte {
 	// Check delete ranges first.
 	for _, r := range b.deleteRanges {
 		if bytes.Compare(key, r.start) >= 0 && bytes.Compare(key, r.end) < 0 {
-			// Check if there's a write that overrides the delete range.
-			if len(b.writes) > 0 {
-				b.ensureSorted()
-				idx := b.sortedSearch(key)
-				if idx < len(b.sorted) && bytes.Equal(b.sorted[idx].key, key) {
-					if b.sorted[idx].value == nil {
-						return nil // explicitly deleted
+			// Check if there's a subsequent write that overrides the delete range.
+			for i := len(b.writes) - 1; i >= 0; i-- {
+				if bytes.Equal(b.writes[i].key, key) {
+					if b.writes[i].value == nil {
+						return nil // explicitly deleted after range delete
 					}
-					return copyBytes(b.sorted[idx].value)
+					return copyBytes(b.writes[i].value)
 				}
 			}
 			return nil // deleted by range
 		}
 	}
 
-	// Check sorted writes buffer (O(log n) binary search).
-	if len(b.writes) > 0 {
-		b.ensureSorted()
-		idx := b.sortedSearch(key)
-		if idx < len(b.sorted) && bytes.Equal(b.sorted[idx].key, key) {
-			if b.sorted[idx].value == nil {
+	// Check writes buffer (last write wins, reverse scan).
+	for i := len(b.writes) - 1; i >= 0; i-- {
+		if bytes.Equal(b.writes[i].key, key) {
+			if b.writes[i].value == nil {
 				return nil // deleted
 			}
-			return copyBytes(b.sorted[idx].value)
+			return copyBytes(b.writes[i].value)
 		}
 	}
 

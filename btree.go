@@ -521,6 +521,14 @@ func (t *btree) bulkInsert(mutations []mutation) {
 					usedBytes -= leafCellSize(len(cells[insertIdx].key), len(cells[insertIdx].value), cells[insertIdx].isVlog)
 					usedBytes += newCellSize
 					cells[insertIdx] = newCell
+					// Budget check: updates can grow values, pushing past the
+					// split-safe limit. Apply this update but stop adding more;
+					// splitUpward will handle the overflow.
+					if usedBytes > budget {
+						modified = true
+						idx++
+						break
+					}
 				} else {
 					// New insert — check budget.
 					if usedBytes+newCellSize > budget {
