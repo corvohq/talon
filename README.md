@@ -15,16 +15,16 @@ The result is ~2700 lines of Go with zero dependencies. The entire read path is 
 
 ## Benchmarks
 
-11th Gen Intel i7-11850H, Go 1.23, Linux. 5 runs, median:
+Apple M4 Pro, Go 1.23, macOS. 10 runs, median:
 
 ```
-goos: linux
-goarch: amd64
-cpu: 11th Gen Intel(R) Core(TM) i7-11850H @ 2.50GHz
+goos: darwin
+goarch: arm64
+cpu: Apple M4 Pro
 
-BenchmarkInsert-16           12,207 ns/op    17,027 B/op    12 allocs/op     ~82K ops/sec
-BenchmarkBatchInsert100-16   97,696 ns/op    83,778 B/op   624 allocs/op   ~1.0M keys/sec
-BenchmarkGet-16                 821 ns/op        40 B/op     2 allocs/op   ~1.2M ops/sec
+BenchmarkInsert-14            4,498 ns/op    17,043 B/op    12 allocs/op    ~222K ops/sec
+BenchmarkBatchInsert100-14   33,585 ns/op    88,704 B/op   626 allocs/op   ~3.0M keys/sec
+BenchmarkGet-14                 377 ns/op        40 B/op     2 allocs/op   ~2.7M ops/sec
 ```
 
 - **Single insert**: full Batch lifecycle — Set, sort, deduplicate, tree walk, leaf decode, insert, encode, page write, meta write
