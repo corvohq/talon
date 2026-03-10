@@ -22,9 +22,9 @@ goos: linux
 goarch: amd64
 cpu: 11th Gen Intel(R) Core(TM) i7-11850H @ 2.50GHz
 
-BenchmarkInsert-16           11,897 ns/op    17,035 B/op    12 allocs/op     ~84K ops/sec
-BenchmarkBatchInsert100-16   83,217 ns/op    83,873 B/op   624 allocs/op   ~1.2M keys/sec
-BenchmarkGet-16                 852 ns/op        40 B/op     2 allocs/op   ~1.2M ops/sec
+BenchmarkInsert-16           12,207 ns/op    17,027 B/op    12 allocs/op     ~82K ops/sec
+BenchmarkBatchInsert100-16   97,696 ns/op    83,778 B/op   624 allocs/op   ~1.0M keys/sec
+BenchmarkGet-16                 821 ns/op        40 B/op     2 allocs/op   ~1.2M ops/sec
 ```
 
 - **Single insert**: full Batch lifecycle — Set, sort, deduplicate, tree walk, leaf decode, insert, encode, page write, meta write
