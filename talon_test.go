@@ -279,6 +279,184 @@ func TestMergeIteratorLastWriteWins(t *testing.T) {
 	b.Close()
 }
 
+func TestIteratorEmptyRange(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	b.Set([]byte("a"), []byte("1"))
+	b.Set([]byte("z"), []byte("2"))
+	b.Commit()
+
+	// Range with no keys in it.
+	b2 := db.NewBatch()
+	iter := b2.NewIter([]byte("m"), []byte("n"))
+	if iter.First() {
+		t.Fatalf("expected empty range, got key %q", iter.Key())
+	}
+	iter.Close()
+	b2.Close()
+}
+
+func TestIteratorUnboundedLower(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	b.Set([]byte("b"), []byte("2"))
+	b.Set([]byte("d"), []byte("4"))
+	b.Set([]byte("f"), []byte("6"))
+	b.Commit()
+
+	// nil lower = start from beginning.
+	b2 := db.NewBatch()
+	iter := b2.NewIter(nil, []byte("e"))
+	var keys []string
+	for iter.First(); iter.Valid(); iter.Next() {
+		keys = append(keys, string(iter.Key()))
+	}
+	iter.Close()
+	b2.Close()
+
+	if len(keys) != 2 || keys[0] != "b" || keys[1] != "d" {
+		t.Fatalf("expected [b d], got %v", keys)
+	}
+}
+
+func TestIteratorUnboundedBoth(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	b.Set([]byte("x"), []byte("1"))
+	b.Set([]byte("a"), []byte("2"))
+	b.Set([]byte("m"), []byte("3"))
+	b.Commit()
+
+	// nil lower + nil upper = full scan.
+	b2 := db.NewBatch()
+	iter := b2.NewIter(nil, nil)
+	var keys []string
+	for iter.First(); iter.Valid(); iter.Next() {
+		keys = append(keys, string(iter.Key()))
+	}
+	iter.Close()
+	b2.Close()
+
+	if len(keys) != 3 || keys[0] != "a" || keys[1] != "m" || keys[2] != "x" {
+		t.Fatalf("expected [a m x], got %v", keys)
+	}
+}
+
+func TestIteratorDeleteRangeVisibility(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	for i := 0; i < 10; i++ {
+		b.Set([]byte(fmt.Sprintf("k-%02d", i)), []byte(fmt.Sprintf("v-%02d", i)))
+	}
+	b.Commit()
+
+	// Delete range [k-03, k-07) in a new batch, then iterate.
+	b2 := db.NewBatch()
+	b2.DeleteRange([]byte("k-03"), []byte("k-07"))
+
+	iter := b2.NewIter(nil, nil)
+	var keys []string
+	for iter.First(); iter.Valid(); iter.Next() {
+		keys = append(keys, string(iter.Key()))
+	}
+	iter.Close()
+	b2.Close()
+
+	// Should see k-00..k-02, k-07..k-09 (6 keys, not 10).
+	if len(keys) != 6 {
+		t.Fatalf("expected 6 keys after delete range, got %d: %v", len(keys), keys)
+	}
+	if keys[0] != "k-00" || keys[2] != "k-02" || keys[3] != "k-07" || keys[5] != "k-09" {
+		t.Fatalf("unexpected keys: %v", keys)
+	}
+}
+
+func TestIteratorAcrossLeafSplits(t *testing.T) {
+	db := tempDB(t)
+
+	// Insert enough keys to force multiple leaf splits.
+	b := db.NewBatch()
+	n := 500
+	for i := 0; i < n; i++ {
+		b.Set([]byte(fmt.Sprintf("key-%04d", i)), []byte(fmt.Sprintf("val-%04d", i)))
+	}
+	b.Commit()
+	db.CheckInvariants()
+
+	// Full scan should return all keys in order.
+	b2 := db.NewBatch()
+	iter := b2.NewIter(nil, nil)
+	var keys []string
+	for iter.First(); iter.Valid(); iter.Next() {
+		keys = append(keys, string(iter.Key()))
+	}
+	iter.Close()
+	b2.Close()
+
+	if len(keys) != n {
+		t.Fatalf("expected %d keys, got %d", n, len(keys))
+	}
+	for i := 1; i < len(keys); i++ {
+		if keys[i] <= keys[i-1] {
+			t.Fatalf("keys not sorted at %d: %q <= %q", i, keys[i], keys[i-1])
+		}
+	}
+	// Spot check first and last.
+	if keys[0] != "key-0000" || keys[n-1] != "key-0499" {
+		t.Fatalf("unexpected range: first=%q last=%q", keys[0], keys[n-1])
+	}
+}
+
+func TestIteratorMergeBatchWithSplitTree(t *testing.T) {
+	db := tempDB(t)
+
+	// Build a tree with enough keys to have multiple leaves.
+	b := db.NewBatch()
+	for i := 0; i < 200; i++ {
+		b.Set([]byte(fmt.Sprintf("k-%04d", i)), []byte(fmt.Sprintf("old-%04d", i)))
+	}
+	b.Commit()
+	db.CheckInvariants()
+
+	// Batch: overwrite some, delete some, add new keys between existing ones.
+	b2 := db.NewBatch()
+	b2.Set([]byte("k-0050"), []byte("updated"))     // overwrite
+	b2.Set([]byte("k-0150"), []byte("updated"))     // overwrite
+	b2.Delete([]byte("k-0100"))                      // delete
+	b2.Set([]byte("k-0100-new"), []byte("inserted")) // new key in gap
+
+	iter := b2.NewIter([]byte("k-0049"), []byte("k-0152"))
+	var result []string
+	for iter.First(); iter.Valid(); iter.Next() {
+		result = append(result, fmt.Sprintf("%s=%s", iter.Key(), iter.Value()))
+	}
+	iter.Close()
+	b2.Close()
+
+	// Verify overwrite, delete, and insert are all visible.
+	found := make(map[string]string)
+	for _, r := range result {
+		parts := bytes.SplitN([]byte(r), []byte("="), 2)
+		found[string(parts[0])] = string(parts[1])
+	}
+	if found["k-0050"] != "updated" {
+		t.Fatalf("k-0050 should be updated, got %q", found["k-0050"])
+	}
+	if _, ok := found["k-0100"]; ok {
+		t.Fatal("k-0100 should be deleted")
+	}
+	if found["k-0100-new"] != "inserted" {
+		t.Fatalf("k-0100-new should be inserted, got %q", found["k-0100-new"])
+	}
+	if found["k-0150"] != "updated" {
+		t.Fatalf("k-0150 should be updated, got %q", found["k-0150"])
+	}
+}
+
 func TestSplitLeaf(t *testing.T) {
 	db := tempDB(t)
 
@@ -516,6 +694,40 @@ func BenchmarkGet(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		db.Get([]byte(fmt.Sprintf("key-%010d", i%100000)))
+	}
+}
+
+func BenchmarkIterator(b *testing.B) {
+	dir := b.TempDir()
+	db, err := Open(dir+"/bench.db", nil)
+	if err != nil {
+		b.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	// Pre-populate with 100K keys.
+	batch := db.NewBatch()
+	for i := 0; i < 100000; i++ {
+		batch.Set(
+			[]byte(fmt.Sprintf("key-%010d", i)),
+			[]byte(fmt.Sprintf("value-%010d", i)),
+		)
+	}
+	batch.Commit()
+
+	// Benchmark: iterate 100 keys per op via batch iterator.
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := fmt.Sprintf("key-%010d", (i*100)%99900)
+		end := fmt.Sprintf("key-%010d", (i*100)%99900+100)
+		batch := db.NewBatch()
+		iter := batch.NewIter([]byte(start), []byte(end))
+		for iter.First(); iter.Valid(); iter.Next() {
+			_ = iter.Key()
+			_ = iter.Value()
+		}
+		iter.Close()
+		batch.Close()
 	}
 }
 
