@@ -114,11 +114,16 @@ func (b *Batch) DeleteRange(start, end []byte) {
 	})
 }
 
-// NewIter returns a merge iterator over the batch buffer and the underlying tree.
-// The iterator sees buffered writes and respects buffered deletes.
+// NewIter returns an iterator over the batch buffer merged with the underlying
+// tree. When the batch has no pending writes or deletes, the merge layer is
+// skipped entirely — the iterator reads directly from the tree via mmap with
+// zero allocations per key.
 func (b *Batch) NewIter(lower, upper []byte) *Iterator {
 	if b.committed {
 		panic("talon: batch: NewIter called after Commit")
+	}
+	if len(b.writes) == 0 && len(b.deleteRanges) == 0 {
+		return newTreeOnlyIterator(b, lower, upper)
 	}
 	return newMergeIterator(b, lower, upper)
 }
@@ -221,12 +226,28 @@ type Iterator struct {
 	sorted   []mutation // sorted, deduped batch mutations within [lower, upper)
 	lower    []byte
 	upper    []byte
+	treeOnly bool // true if no batch writes — skip merge layer entirely
 
 	// Current state.
 	currKey   []byte
 	currValue []byte
 	valid     bool
 	useTree   bool // true if current comes from tree, false if from batch
+}
+
+// newTreeOnlyIterator creates an iterator that reads directly from the tree,
+// bypassing the merge layer. Used when the batch has no pending writes.
+func newTreeOnlyIterator(b *Batch, lower, upper []byte) *Iterator {
+	b.db.mu.RLock()
+	treeIter := b.db.tree.newIterator(lower, upper)
+	treeIter.vlog = b.db.vlog
+	return &Iterator{
+		batch:    b,
+		treeIter: treeIter,
+		treeOnly: true,
+		lower:    lower,
+		upper:    upper,
+	}
 }
 
 func newMergeIterator(b *Batch, lower, upper []byte) *Iterator {
@@ -268,12 +289,22 @@ func newMergeIterator(b *Batch, lower, upper []byte) *Iterator {
 }
 
 func (it *Iterator) First() bool {
+	if it.treeOnly {
+		ok := it.treeIter.First()
+		it.valid = ok
+		return ok
+	}
 	it.treeIter.First()
 	it.batchIdx = 0
 	return it.step()
 }
 
 func (it *Iterator) Next() bool {
+	if it.treeOnly {
+		ok := it.treeIter.Next()
+		it.valid = ok
+		return ok
+	}
 	// Advance whichever source was used.
 	// Note: step() already advances the tree past duplicates when batch
 	// overrides (cmp == 0 case), so no extra duplicate handling needed here.
@@ -374,9 +405,21 @@ func (it *Iterator) isDeletedByRange(key []byte) bool {
 	return false
 }
 
-func (it *Iterator) Valid() bool   { return it.valid }
-func (it *Iterator) Key() []byte   { return it.currKey }
-func (it *Iterator) Value() []byte { return it.currValue }
+func (it *Iterator) Valid() bool { return it.valid }
+
+func (it *Iterator) Key() []byte {
+	if it.treeOnly {
+		return it.treeIter.Key()
+	}
+	return it.currKey
+}
+
+func (it *Iterator) Value() []byte {
+	if it.treeOnly {
+		return it.treeIter.Value()
+	}
+	return it.currValue
+}
 
 func (it *Iterator) Close() {
 	it.treeIter.Close()

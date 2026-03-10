@@ -112,6 +112,28 @@ func searchInternalRawIdx(cellData []byte, count int, key []byte) (int, pageID) 
 	panic("searchInternalRawIdx: fell through without finding child")
 }
 
+// rawInternalCellKey returns the key of cell at index idx from raw internal
+// cell bytes. Returns nil for the rightmost child (key_len == 0).
+// Internal cell format: [child_pgid:8][key_len:2][key_data...].
+// Zero allocations — returns a sub-slice of cellData.
+func rawInternalCellKey(cellData []byte, count, idx int) []byte {
+	off := 0
+	for i := 0; i < count; i++ {
+		kl := int(binary.LittleEndian.Uint16(cellData[off+8:]))
+		if i == idx {
+			if kl == 0 {
+				return nil
+			}
+			return cellData[off+10 : off+10+kl]
+		}
+		if kl == 0 {
+			break // rightmost, no more cells
+		}
+		off += 10 + kl
+	}
+	panic(fmt.Sprintf("rawInternalCellKey: index %d out of range (count=%d)", idx, count))
+}
+
 // searchLeafRaw finds the value for key in raw leaf cell bytes using binary
 // search. Leaf cell format: [key_len:2][val_len:2][key_data...][val_data...].
 // Zero allocations except for the returned value copy.
@@ -361,37 +383,89 @@ func (t *btree) bulkInsert(mutations []mutation) {
 	idx := 0
 	for idx < len(mutations) {
 		// Walk tree to find leaf for mutations[idx].
-		var path [maxTreeDepth]pathEntry
+		// Use zero-copy mmap for internal nodes (common case).
+		// Only decode *page objects for the leaf and on the rare split path.
+		var rawPath [maxTreeDepth]struct {
+			id    pageID
+			index int
+		}
 		depth := 0
 		pgid := t.root
+		var leafUpper []byte
+		usedMmap := true
 
 		for {
-			p := t.readPage(pgid)
-			if p.isLeaf() {
-				path[depth] = pathEntry{page: p, index: -1}
+			raw := t.file.readPageRaw(pgid)
+			if raw == nil {
+				usedMmap = false
+				break
+			}
+			flags := binary.LittleEndian.Uint16(raw[0:2])
+			count := int(binary.LittleEndian.Uint16(raw[2:4]))
+			cellData := raw[pageHeaderSize:]
+
+			if flags == pageTypeLeaf {
+				rawPath[depth].id = pgid
+				rawPath[depth].index = -1
 				depth++
 				break
 			}
-			pidx, child := t.searchInternalIdx(p, mutations[idx].key)
-			path[depth] = pathEntry{page: p, index: pidx}
+
+			pidx, child := searchInternalRawIdx(cellData, count, mutations[idx].key)
+			rawPath[depth].id = pgid
+			rawPath[depth].index = pidx
 			depth++
+
+			// Compute upper bound from this ancestor (zero-copy).
+			upperKey := rawInternalCellKey(cellData, count, pidx)
+			if upperKey != nil {
+				leafUpper = upperKey // bounds only tighten going down
+			}
+
 			pgid = child
+		}
+
+		// Build path with decoded pages only when needed.
+		var path [maxTreeDepth]pathEntry
+		if usedMmap {
+			// Only decode the leaf page (needs mutation).
+			// Internal node pages are decoded lazily if a split propagates up.
+			for i := 0; i < depth-1; i++ {
+				path[i] = pathEntry{id: rawPath[i].id, index: rawPath[i].index}
+			}
+			leaf := t.readPage(rawPath[depth-1].id)
+			path[depth-1] = pathEntry{page: leaf, id: rawPath[depth-1].id, index: -1}
+		} else {
+			// Fallback: decode all pages.
+			leafUpper = nil
+			for i := 0; i < depth; i++ {
+				p := t.readPage(rawPath[i].id)
+				path[i] = pathEntry{page: p, id: rawPath[i].id, index: rawPath[i].index}
+			}
+			// Walk remaining levels with allocating reads.
+			for {
+				p := t.readPage(pgid)
+				if p.isLeaf() {
+					path[depth] = pathEntry{page: p, id: pgid, index: -1}
+					depth++
+					break
+				}
+				pidx, child := t.searchInternalIdx(p, mutations[idx].key)
+				path[depth] = pathEntry{page: p, id: pgid, index: pidx}
+				depth++
+				pgid = child
+			}
+			// Compute bounds from decoded pages.
+			for d := 0; d < depth-1; d++ {
+				ancestorCells := t.parseInternalCells(path[d].page)
+				if upperKey := ancestorCells[path[d].index].key; upperKey != nil {
+					leafUpper = upperKey
+				}
+			}
 		}
 
 		leaf := path[depth-1].page
 		cells := t.parseLeafCellsMut(leaf)
-
-		// Determine upper bound for this leaf from ALL ancestors.
-		// Walking only the direct parent is wrong: when the leaf is the
-		// rightmost child of a non-root internal node, the direct parent's
-		// key is nil but a higher ancestor provides the real bound.
-		var leafUpper []byte
-		for d := 0; d < depth-1; d++ {
-			ancestorCells := t.parseInternalCells(path[d].page)
-			if upperKey := ancestorCells[path[d].index].key; upperKey != nil {
-				leafUpper = upperKey // bounds only tighten going down
-			}
-		}
 
 		// Track max cell size and total bytes for split-safe budget.
 		// Budget: 2*capacity - maxCell guarantees a valid byte-balanced
@@ -482,8 +556,9 @@ func (t *btree) bulkInsert(mutations []mutation) {
 // --- Internal helpers ---
 
 type pathEntry struct {
-	page  *page
-	index int // cell index in internal page, -1 for leaf
+	page  *page   // decoded page (may be nil for internal nodes in mmap fast path)
+	id    pageID  // page ID (always set; used to lazily decode page on split)
+	index int     // cell index in internal page, -1 for leaf
 }
 
 func (t *btree) readPage(id pageID) *page {
@@ -610,6 +685,10 @@ func (t *btree) removeFromLeaf(p *page, key []byte) bool {
 // them when it reaches that level and confirms they fit (or splits them).
 func (t *btree) splitUpward(path []pathEntry) {
 	for i := len(path) - 1; i >= 0; i-- {
+		// Lazily decode page if needed (mmap fast path defers internal node decode).
+		if path[i].page == nil {
+			path[i].page = t.readPage(path[i].id)
+		}
 		p := path[i].page
 		if t.pageUsed(p) <= t.pageSize-pageHeaderSize {
 			if p.dirty {
@@ -630,6 +709,10 @@ func (t *btree) splitUpward(path []pathEntry) {
 		if i == 0 {
 			t.newRoot(p.id, midKey, right.id)
 		} else {
+			// Lazily decode parent if needed.
+			if path[i-1].page == nil {
+				path[i-1].page = t.readPage(path[i-1].id)
+			}
 			parent := path[i-1].page
 			t.insertIntoInternal(parent, midKey, right.id)
 			parent.dirty = true
@@ -906,14 +989,28 @@ func (t *btree) pageUsed(p *page) int {
 // --- Iterator ---
 
 // treeIterator iterates over leaf cells in key order within [lower, upper).
+// Uses zero-copy mmap reads when available (the caller holds db.mu.RLock,
+// so mmap pages are stable). Falls back to allocating reads when mmap is
+// unavailable (e.g. FaultFS).
 type treeIterator struct {
 	tree  *btree
 	vlog  *valueLog
 	lower []byte
 	upper []byte
+
+	// Zero-copy mmap path: raw page bytes + cell offset table.
+	raw      []byte         // current leaf page raw bytes (mmap alias)
+	offsets  []uint16       // cell start offsets within cellData
+	cellData []byte         // raw[pageHeaderSize:]
+	nextPgID pageID         // next leaf page ID from header
+	useMmap  bool           // true if using zero-copy path
+
+	// Fallback allocating path.
 	page  *page
 	cells []leafCell
+
 	idx   int
+	count int
 	valid bool
 }
 
@@ -926,18 +1023,107 @@ func (t *btree) newIterator(lower, upper []byte) *treeIterator {
 }
 
 func (it *treeIterator) First() bool {
-	// Find the leaf containing lower bound.
-	p := it.tree.readPage(it.tree.root)
+	// Try zero-copy mmap path for internal node traversal.
+	pgid := it.tree.root
+	raw := it.tree.file.readPageRaw(pgid)
+	if raw != nil {
+		it.useMmap = true
+		for {
+			flags := binary.LittleEndian.Uint16(raw[0:2])
+			count := int(binary.LittleEndian.Uint16(raw[2:4]))
+			if flags == pageTypeLeaf {
+				it.setRawLeaf(raw, count)
+				it.idx = it.rawSearchIdx(it.lower)
+				return it.advance()
+			}
+			pgid = searchInternalRaw(raw[pageHeaderSize:], count, it.lower)
+			raw = it.tree.file.readPageRaw(pgid)
+			if raw == nil {
+				// mmap became unavailable mid-walk, fall back.
+				it.useMmap = false
+				break
+			}
+		}
+	}
+
+	// Fallback: allocating path.
+	it.useMmap = false
+	p := it.tree.readPage(pgid)
 	for p.isInternal() {
 		child := it.tree.searchInternal(p, it.lower)
 		p = it.tree.readPage(child)
 	}
-
 	it.page = p
 	it.cells = it.tree.parseLeafCells(p)
+	it.count = len(it.cells)
 	it.idx = it.tree.leafSearchIdx(it.cells, it.lower)
-
 	return it.advance()
+}
+
+// setRawLeaf sets up the zero-copy leaf state from raw mmap bytes.
+func (it *treeIterator) setRawLeaf(raw []byte, count int) {
+	it.raw = raw
+	it.count = count
+	it.nextPgID = pageID(binary.LittleEndian.Uint64(raw[8:16]))
+	it.cellData = raw[pageHeaderSize:]
+
+	// Build offset table for O(1) cell access.
+	if cap(it.offsets) < count {
+		it.offsets = make([]uint16, count)
+	} else {
+		it.offsets = it.offsets[:count]
+	}
+	off := 0
+	for i := 0; i < count; i++ {
+		it.offsets[i] = uint16(off)
+		kl := int(binary.LittleEndian.Uint16(it.cellData[off:]))
+		vLen := binary.LittleEndian.Uint16(it.cellData[off+2:])
+		off += 4 + kl
+		if vLen == valLenVlog {
+			off += vlogPtrSize
+		} else {
+			off += int(vLen)
+		}
+	}
+}
+
+// rawSearchIdx returns the index where key would be found using binary search
+// on raw mmap bytes. Zero allocations.
+func (it *treeIterator) rawSearchIdx(key []byte) int {
+	lo, hi := 0, it.count
+	for lo < hi {
+		mid := (lo + hi) / 2
+		o := int(it.offsets[mid])
+		kl := int(binary.LittleEndian.Uint16(it.cellData[o:]))
+		k := it.cellData[o+4 : o+4+kl]
+		if bytes.Compare(k, key) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// rawKey returns the key at index i from raw mmap bytes. Zero allocations.
+func (it *treeIterator) rawKey(i int) []byte {
+	o := int(it.offsets[i])
+	kl := int(binary.LittleEndian.Uint16(it.cellData[o:]))
+	return it.cellData[o+4 : o+4+kl]
+}
+
+// rawValue returns the value at index i, reading from vlog if needed.
+func (it *treeIterator) rawValue(i int) []byte {
+	o := int(it.offsets[i])
+	kl := int(binary.LittleEndian.Uint16(it.cellData[o:]))
+	vLen := binary.LittleEndian.Uint16(it.cellData[o+2:])
+	valOff := o + 4 + kl
+	if vLen == valLenVlog {
+		voff := binary.LittleEndian.Uint64(it.cellData[valOff:])
+		vlen := binary.LittleEndian.Uint32(it.cellData[valOff+8:])
+		return it.vlog.read(voff, vlen)
+	}
+	return it.cellData[valOff : valOff+int(vLen)]
 }
 
 func (it *treeIterator) Next() bool {
@@ -947,23 +1133,51 @@ func (it *treeIterator) Next() bool {
 
 func (it *treeIterator) advance() bool {
 	for {
-		if it.idx < len(it.cells) {
-			cell := it.cells[it.idx]
-			// Check upper bound.
-			if it.upper != nil && bytes.Compare(cell.key, it.upper) >= 0 {
+		if it.idx < it.count {
+			var key []byte
+			if it.useMmap {
+				key = it.rawKey(it.idx)
+			} else {
+				key = it.cells[it.idx].key
+			}
+			if it.upper != nil && bytes.Compare(key, it.upper) >= 0 {
 				it.valid = false
 				return false
 			}
 			it.valid = true
 			return true
 		}
+
 		// Move to next leaf page.
+		if it.useMmap {
+			if it.nextPgID == invalidPageID || it.nextPgID == 0 {
+				it.valid = false
+				return false
+			}
+			raw := it.tree.file.readPageRaw(it.nextPgID)
+			if raw != nil {
+				count := int(binary.LittleEndian.Uint16(raw[2:4]))
+				it.setRawLeaf(raw, count)
+				it.idx = 0
+				continue
+			}
+			// mmap unavailable — fall back to allocating for this page.
+			it.useMmap = false
+			p := it.tree.readPage(it.nextPgID)
+			it.page = p
+			it.cells = it.tree.parseLeafCells(p)
+			it.count = len(it.cells)
+			it.idx = 0
+			continue
+		}
+
 		if it.page.next == invalidPageID || it.page.next == 0 {
 			it.valid = false
 			return false
 		}
 		it.page = it.tree.readPage(it.page.next)
 		it.cells = it.tree.parseLeafCells(it.page)
+		it.count = len(it.cells)
 		it.idx = 0
 	}
 }
@@ -972,11 +1186,17 @@ func (it *treeIterator) Valid() bool { return it.valid }
 
 func (it *treeIterator) Key() []byte {
 	assert(it.valid, "iterator: Key called on invalid iterator")
+	if it.useMmap {
+		return it.rawKey(it.idx)
+	}
 	return it.cells[it.idx].key
 }
 
 func (it *treeIterator) Value() []byte {
 	assert(it.valid, "iterator: Value called on invalid iterator")
+	if it.useMmap {
+		return it.rawValue(it.idx)
+	}
 	cell := it.cells[it.idx]
 	if cell.isVlog {
 		return it.vlog.read(cell.vlogOff, cell.vlogLen)
@@ -986,6 +1206,9 @@ func (it *treeIterator) Value() []byte {
 
 func (it *treeIterator) Close() {
 	it.valid = false
+	it.raw = nil
+	it.cellData = nil
+	it.offsets = nil
 	it.page = nil
 	it.cells = nil
 }
