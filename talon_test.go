@@ -60,6 +60,55 @@ func TestBatchReadYourWrites(t *testing.T) {
 	b2.Close()
 }
 
+func TestBatchDeleteThenRead(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	b.Set([]byte("key"), []byte("val"))
+	b.Commit()
+
+	// Delete in a new batch, read before commit — should return nil.
+	b2 := db.NewBatch()
+	b2.Delete([]byte("key"))
+	if v := b2.Get([]byte("key")); v != nil {
+		t.Fatalf("expected nil after delete, got %q", v)
+	}
+	b2.Close()
+
+	// Original value should still be visible (batch was not committed).
+	if v := db.Get([]byte("key")); !bytes.Equal(v, []byte("val")) {
+		t.Fatalf("expected %q, got %q", "val", v)
+	}
+}
+
+func TestBatchDeleteRangeOverride(t *testing.T) {
+	db := tempDB(t)
+
+	b := db.NewBatch()
+	b.Set([]byte("a"), []byte("1"))
+	b.Set([]byte("b"), []byte("2"))
+	b.Set([]byte("c"), []byte("3"))
+	b.Commit()
+
+	// Delete range [a, d), then override "b" with a new value.
+	b2 := db.NewBatch()
+	b2.DeleteRange([]byte("a"), []byte("d"))
+	b2.Set([]byte("b"), []byte("new"))
+
+	// "a" and "c" should be nil (deleted by range).
+	if v := b2.Get([]byte("a")); v != nil {
+		t.Fatalf("a: expected nil, got %q", v)
+	}
+	if v := b2.Get([]byte("c")); v != nil {
+		t.Fatalf("c: expected nil, got %q", v)
+	}
+	// "b" should reflect the override.
+	if v := b2.Get([]byte("b")); !bytes.Equal(v, []byte("new")) {
+		t.Fatalf("b: expected %q, got %q", "new", v)
+	}
+	b2.Close()
+}
+
 func TestDelete(t *testing.T) {
 	db := tempDB(t)
 
