@@ -86,7 +86,7 @@ The only allocation is the returned value copy (to avoid aliasing mmap'd memory)
 
 `Batch` buffers mutations in memory. `Commit` applies them atomically:
 
-1. Sort and deduplicate mutations (cached — shared with `Get` and `NewIter`)
+1. Sort and deduplicate mutations (incremental — only new writes since last sort are sorted and merged)
 2. Route large values to the value log
 3. **Single mutation fast path**: walk tree via raw mmap (zero-alloc traversal), only decode the target leaf page, insert, encode, write
 4. **Bulk path**: walk internal nodes via mmap (`searchInternalRawIdx`), compute leaf bounds from raw bytes (`rawInternalCellKey`), only decode leaf pages. Group sorted mutations by leaf — parse once, encode once, write once. Parent pages decoded lazily only if a split propagates up.
@@ -94,9 +94,9 @@ The only allocation is the returned value copy (to avoid aliasing mmap'd memory)
 6. Write meta page to alternate slot with incremented `txID`
 
 Batch read-your-writes:
-- `Get` uses O(log n) binary search on cached sorted mutations, falls through to tree
+- `Get` uses a two-phase lookup: reverse linear scan on the unsorted tail (writes since last sort, typically 5-10 entries), then O(log n) binary search on the sorted cache. No re-sort triggered.
 - `NewIter` on a clean batch (no writes) goes directly to the zero-copy tree iterator
-- `NewIter` on a dirty batch slices the cached sorted mutations by range bounds (no re-sort)
+- `NewIter` on a dirty batch triggers incremental sort (only new writes), then slices by range bounds
 
 Write-path optimizations:
 - Tree walk uses `readPageRaw` (mmap) instead of allocating `*page` structs for internal nodes
@@ -105,6 +105,11 @@ Write-path optimizations:
 - Reusable `[]leafCell` slice (`parseLeafCellsMut`) for write-path cell parsing
 - `decodePage` aliases the read buffer instead of copying `cellData`
 - Bounds checks are inline `if/panic` instead of `assert(cond, fmt, args...any)` to avoid Go's variadic interface boxing
+
+Batch allocation optimizations:
+- Arena allocator (`arenaAlloc`) copies keys/values into a single growing byte buffer, amortizing many small allocations into fewer large ones (4KB minimum, 2x growth)
+- Incremental sort: `ensureSorted` tracks `sortedAt` — only new writes are sorted and merged with the existing sorted cache (O(k log k + n) instead of O(n log n) full re-sort)
+- Reusable merge buffer (`mergeBuf`) for incremental sort merges
 
 ### Concurrency
 

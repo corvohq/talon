@@ -3,7 +3,7 @@ package talon
 import (
 	"bytes"
 	"fmt"
-	"sort"
+	"slices"
 )
 
 // Batch buffers mutations in memory and applies them atomically on Commit.
@@ -16,10 +16,17 @@ type Batch struct {
 	deleteRanges []keyRange
 	committed    bool
 
-	// Cached sorted+deduped writes. Built lazily on first NewIter/Get,
-	// invalidated on Set/Delete/DeleteRange.
-	sorted      []mutation
-	sortedValid bool
+	// Cached sorted+deduped writes. Built lazily on first NewIter/Get.
+	// sortedAt tracks how many writes were incorporated into the sorted
+	// cache; new writes beyond that index are sorted and merged
+	// incrementally rather than re-sorting the entire slice.
+	sorted   []mutation
+	sortedAt int // number of writes incorporated into sorted
+	// mergeBuf is a reusable buffer for merge operations to reduce GC pressure.
+	mergeBuf []mutation
+	// arena is a contiguous byte buffer for key/value copies.
+	// Reduces per-mutation heap allocations to a single growing buffer.
+	arena []byte
 }
 
 type mutation struct {
@@ -35,27 +42,95 @@ type keyRange struct {
 	end   []byte
 }
 
-// ensureSorted builds the sorted+deduped cache if it's stale.
+// ensureSorted builds the sorted+deduped cache incrementally.
+//
+// On the first call, all writes are sorted. On subsequent calls, only the
+// new writes (appended since the last sort) are sorted and merged into the
+// existing sorted slice. This turns the common apply pattern (write a few
+// keys, iterate, write a few more, iterate again) from O(n² log n) to
+// O(k log k + n) where k is the number of new writes.
 func (b *Batch) ensureSorted() {
-	if b.sortedValid {
+	if b.sortedAt == len(b.writes) {
+		return // already up to date
+	}
+
+	cmpMut := func(a, b mutation) int {
+		return bytes.Compare(a.key, b.key)
+	}
+
+	if b.sortedAt == 0 {
+		// First sort: copy everything, sort, dedup.
+		// Reuse sorted buffer if large enough.
+		n := len(b.writes)
+		if cap(b.sorted) >= n {
+			b.sorted = b.sorted[:n]
+		} else {
+			b.sorted = make([]mutation, n)
+		}
+		copy(b.sorted, b.writes)
+		slices.SortStableFunc(b.sorted, cmpMut)
+		b.sorted = dedupMutations(b.sorted)
+		b.sortedAt = len(b.writes)
 		return
 	}
-	// Copy, sort, dedup.
-	b.sorted = make([]mutation, len(b.writes))
-	copy(b.sorted, b.writes)
-	sort.SliceStable(b.sorted, func(i, j int) bool {
-		return bytes.Compare(b.sorted[i].key, b.sorted[j].key) < 0
-	})
-	deduped := b.sorted[:0]
-	for i, m := range b.sorted {
-		if i > 0 && bytes.Equal(b.sorted[i-1].key, m.key) {
+
+	// Incremental: sort only new writes, then merge with double-buffering.
+	newCount := len(b.writes) - b.sortedAt
+	if cap(b.mergeBuf) >= newCount {
+		b.mergeBuf = b.mergeBuf[:newCount]
+	} else {
+		b.mergeBuf = make([]mutation, newCount)
+	}
+	copy(b.mergeBuf, b.writes[b.sortedAt:])
+	slices.SortStableFunc(b.mergeBuf, cmpMut)
+	b.mergeBuf = dedupMutations(b.mergeBuf)
+
+	// Forward merge sorted (old) + mergeBuf (new writes).
+	// We need a separate output buffer — can't reuse either input's backing
+	// array because the forward merge may write ahead of the read position.
+	oldSorted := b.sorted
+	newWrites := b.mergeBuf
+	mergedLen := len(oldSorted) + len(newWrites)
+
+	out := make([]mutation, 0, mergedLen)
+
+	i, j := 0, 0
+	for i < len(oldSorted) && j < len(newWrites) {
+		cmp := bytes.Compare(oldSorted[i].key, newWrites[j].key)
+		if cmp < 0 {
+			out = append(out, oldSorted[i])
+			i++
+		} else if cmp > 0 {
+			out = append(out, newWrites[j])
+			j++
+		} else {
+			out = append(out, newWrites[j]) // new write wins
+			i++
+			j++
+		}
+	}
+	out = append(out, oldSorted[i:]...)
+	out = append(out, newWrites[j:]...)
+
+	b.sorted = out
+	b.sortedAt = len(b.writes)
+}
+
+// dedupMutations removes duplicate keys from a sorted slice,
+// keeping the last occurrence (last write wins).
+func dedupMutations(s []mutation) []mutation {
+	if len(s) <= 1 {
+		return s
+	}
+	deduped := s[:0]
+	for i, m := range s {
+		if i > 0 && bytes.Equal(s[i-1].key, m.key) {
 			deduped[len(deduped)-1] = m
 		} else {
 			deduped = append(deduped, m)
 		}
 	}
-	b.sorted = deduped
-	b.sortedValid = true
+	return deduped
 }
 
 // sortedSearch returns the index of key in the sorted cache using binary search.
@@ -76,11 +151,10 @@ func (b *Batch) sortedSearch(key []byte) int {
 // Get returns the value for key. Checks the batch buffer first,
 // then falls through to the underlying tree.
 //
-// Uses a reverse linear scan (not the sorted cache) because Get is
-// frequently interleaved with Set in apply pipelines. Re-sorting after
-// every Set would be O(n² log n); the reverse scan is O(k) where k is
-// the distance to the last write of this key (typically 1-2 for
-// read-modify-write patterns).
+// Uses a two-phase strategy: first checks the unsorted tail (writes since
+// last sort) with reverse linear scan, then checks the sorted cache with
+// binary search. This avoids triggering a re-sort on every Get while
+// keeping lookup fast for large batches.
 func (b *Batch) Get(key []byte) []byte {
 	if b.committed {
 		panic("talon: batch: Get called after Commit")
@@ -102,17 +176,43 @@ func (b *Batch) Get(key []byte) []byte {
 		}
 	}
 
-	// Check writes buffer (last write wins, reverse scan).
-	for i := len(b.writes) - 1; i >= 0; i-- {
+	if len(b.writes) == 0 {
+		return b.db.Get(key)
+	}
+
+	// Phase 1: Check unsorted tail (writes since last sort) with reverse scan.
+	// This is typically 5-10 entries (one job operation's writes).
+	for i := len(b.writes) - 1; i >= b.sortedAt; i-- {
 		if bytes.Equal(b.writes[i].key, key) {
 			if b.writes[i].value == nil {
-				return nil // deleted
+				return nil
 			}
 			return copyBytes(b.writes[i].value)
 		}
 	}
 
-	// Fall through to tree.
+	// Phase 2: Check sorted cache with binary search (if it exists).
+	if len(b.sorted) > 0 {
+		idx := b.sortedSearch(key)
+		if idx < len(b.sorted) && bytes.Equal(b.sorted[idx].key, key) {
+			if b.sorted[idx].value == nil {
+				return nil
+			}
+			return copyBytes(b.sorted[idx].value)
+		}
+	} else if b.sortedAt > 0 {
+		// No sorted cache but sortedAt > 0 shouldn't happen, fall through.
+		// Scan all writes as fallback.
+		for i := b.sortedAt - 1; i >= 0; i-- {
+			if bytes.Equal(b.writes[i].key, key) {
+				if b.writes[i].value == nil {
+					return nil
+				}
+				return copyBytes(b.writes[i].value)
+			}
+		}
+	}
+
 	return b.db.Get(key)
 }
 
@@ -130,16 +230,15 @@ func (b *Batch) Set(key, value []byte) {
 
 	// Normalize nil to empty: nil value is the delete sentinel in mutations,
 	// so Set must always store a non-nil value to distinguish from Delete.
-	v := copyBytes(value)
+	v := b.arenaAlloc(value)
 	if v == nil {
 		v = []byte{}
 	}
 
 	b.writes = append(b.writes, mutation{
-		key:   copyBytes(key),
+		key:   b.arenaAlloc(key),
 		value: v,
 	})
-	b.sortedValid = false
 }
 
 // Delete marks a key for deletion in the batch buffer.
@@ -148,10 +247,9 @@ func (b *Batch) Delete(key []byte) {
 		panic("talon: batch: Delete called after Commit")
 	}
 	b.writes = append(b.writes, mutation{
-		key:   copyBytes(key),
+		key:   b.arenaAlloc(key),
 		value: nil, // nil = delete
 	})
-	b.sortedValid = false
 }
 
 // DeleteRange marks all keys in [start, end) for deletion.
@@ -160,10 +258,10 @@ func (b *Batch) DeleteRange(start, end []byte) {
 		panic("talon: batch: DeleteRange called after Commit")
 	}
 	b.deleteRanges = append(b.deleteRanges, keyRange{
-		start: copyBytes(start),
-		end:   copyBytes(end),
+		start: b.arenaAlloc(start),
+		end:   b.arenaAlloc(end),
 	})
-	b.sortedValid = false
+	b.sortedAt = 0 // delete ranges invalidate the entire sort cache
 }
 
 // NewIter returns an iterator over the batch buffer merged with the underlying
@@ -252,7 +350,7 @@ func (b *Batch) Close() {
 	b.writes = nil
 	b.deleteRanges = nil
 	b.sorted = nil
-	b.sortedValid = false
+	b.sortedAt = 0
 	b.committed = true
 }
 
@@ -466,4 +564,34 @@ func copyBytes(b []byte) []byte {
 	c := make([]byte, len(b))
 	copy(c, b)
 	return c
+}
+
+// arenaAlloc copies b into the arena and returns the slice.
+// This amortizes many small allocations into fewer large ones.
+func (batch *Batch) arenaAlloc(b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	n := len(b)
+	if n == 0 {
+		return []byte{}
+	}
+	// Grow arena if needed.
+	if cap(batch.arena)-len(batch.arena) < n {
+		// Grow by at least 4KB or 2x current size.
+		newCap := len(batch.arena) + n
+		if newCap < 4096 {
+			newCap = 4096
+		}
+		if c := cap(batch.arena) * 2; c > newCap {
+			newCap = c
+		}
+		newArena := make([]byte, len(batch.arena), newCap)
+		copy(newArena, batch.arena)
+		batch.arena = newArena
+	}
+	start := len(batch.arena)
+	batch.arena = batch.arena[:start+n]
+	copy(batch.arena[start:], b)
+	return batch.arena[start : start+n]
 }
