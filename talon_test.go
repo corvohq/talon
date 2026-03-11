@@ -731,6 +731,109 @@ func BenchmarkIterator(b *testing.B) {
 	}
 }
 
+// BenchmarkApplyPipeline models Corvo's FSM apply pattern: a single batch
+// with many interleaved Set/Get/Iterate calls across multiple "operations".
+// Each operation writes 3-5 keys, reads 1-2 back, and does a prefix scan.
+// This exercises incremental sort, two-phase Get, and arena allocation.
+func BenchmarkApplyPipeline(b *testing.B) {
+	dir := b.TempDir()
+	db, err := Open(dir+"/bench.db", nil)
+	if err != nil {
+		b.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	// Pre-populate with 10K keys to simulate existing data.
+	setup := db.NewBatch()
+	for i := 0; i < 10000; i++ {
+		setup.Set(
+			fmt.Appendf(nil, "j|%010d", i),
+			fmt.Appendf(nil, "val-%010d", i),
+		)
+	}
+	setup.Commit()
+
+	// Each benchmark iteration: one "apply batch" with 64 operations.
+	// Models a Raft apply of 64 enqueue/fetch/ack ops sharing one kv.Batch.
+	const opsPerBatch = 64
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for i := 0; i < b.N; i++ {
+		batch := db.NewBatch()
+
+		for op := 0; op < opsPerBatch; op++ {
+			base := (i*opsPerBatch + op) * 5
+
+			// Write 3-5 keys (like enqueue writing job + queue state).
+			for k := 0; k < 5; k++ {
+				key := fmt.Appendf(nil, "j|%010d", 10000+base+k)
+				val := fmt.Appendf(nil, "payload-%010d", base+k)
+				batch.Set(key, val)
+			}
+
+			// Read back 2 keys (like fetch reading job header + queue).
+			_ = batch.Get(fmt.Appendf(nil, "j|%010d", 10000+base))
+			_ = batch.Get(fmt.Appendf(nil, "j|%010d", 10000+base+1))
+
+			// Prefix scan over 10 keys (like listing active queue jobs).
+			lower := fmt.Appendf(nil, "j|%010d", base%10000)
+			upper := fmt.Appendf(nil, "j|%010d", base%10000+10)
+			iter := batch.NewIter(lower, upper)
+			for iter.First(); iter.Valid(); iter.Next() {
+				_ = iter.Key()
+			}
+			iter.Close()
+		}
+
+		batch.Commit()
+	}
+}
+
+// BenchmarkBatchGet measures Batch.Get with interleaved Set calls,
+// exercising the two-phase lookup (unsorted tail + sorted cache).
+func BenchmarkBatchGet(b *testing.B) {
+	dir := b.TempDir()
+	db, err := Open(dir+"/bench.db", nil)
+	if err != nil {
+		b.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	// Pre-populate.
+	setup := db.NewBatch()
+	for i := 0; i < 10000; i++ {
+		setup.Set(
+			fmt.Appendf(nil, "key-%010d", i),
+			fmt.Appendf(nil, "value-%010d", i),
+		)
+	}
+	setup.Commit()
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for i := 0; i < b.N; i++ {
+		batch := db.NewBatch()
+
+		// Simulate 100 interleaved Set/Get pairs.
+		for j := 0; j < 100; j++ {
+			n := i*100 + j
+			batch.Set(
+				fmt.Appendf(nil, "key-%010d", 10000+n),
+				fmt.Appendf(nil, "value-%010d", n),
+			)
+			// Read back a recently-written key (hits unsorted tail).
+			_ = batch.Get(fmt.Appendf(nil, "key-%010d", 10000+n))
+			// Read an older key (hits sorted cache or tree).
+			_ = batch.Get(fmt.Appendf(nil, "key-%010d", j%10000))
+		}
+
+		batch.Close()
+	}
+}
+
 // TestStress exercises concurrent reads and writes, verifying data integrity.
 // Run with -race to catch data races.
 func TestStress(t *testing.T) {
