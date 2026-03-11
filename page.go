@@ -43,7 +43,8 @@ type page struct {
 	flags    uint16
 	count    uint16
 	next     pageID // leaf→next leaf, freelist→next freelist page
-	cellData []byte // raw cell bytes after the header
+	cellData []byte   // raw cell bytes after the header (excludes slot directory)
+	slots    []uint16 // cell offsets within cellData (slot directory)
 	dirty    bool
 }
 
@@ -188,10 +189,15 @@ func encodePage(p *page, pageSize int) []byte {
 }
 
 // encodePageInto encodes a page into an existing buffer. Zero allocations.
+//
+// Page layout: [header:16][cells...][free space][slot_0:2][slot_1:2]...[slot_n:2]
+// The slot directory at the page tail stores uint16 offsets of each cell within
+// the cell data region, enabling O(log n) binary search without scanning.
 func encodePageInto(dst []byte, p *page, pageSize int) {
-	if len(p.cellData) > pageSize-pageHeaderSize {
-		panic(fmt.Sprintf("talon: encodePage: cell data %d exceeds page capacity %d for page %d",
-			len(p.cellData), pageSize-pageHeaderSize, p.id))
+	slotBytes := int(p.count) * 2
+	if len(p.cellData)+slotBytes > pageSize-pageHeaderSize {
+		panic(fmt.Sprintf("talon: encodePage: cell data %d + slots %d exceeds page capacity %d for page %d",
+			len(p.cellData), slotBytes, pageSize-pageHeaderSize, p.id))
 	}
 
 	binary.LittleEndian.PutUint16(dst[0:2], p.flags)
@@ -200,8 +206,15 @@ func encodePageInto(dst []byte, p *page, pageSize int) {
 	binary.LittleEndian.PutUint64(dst[8:16], uint64(p.next))
 
 	n := copy(dst[pageHeaderSize:], p.cellData)
-	// Clear tail to avoid stale data from buffer reuse.
-	clear(dst[pageHeaderSize+n:])
+
+	// Write slot directory at page tail.
+	slotStart := pageSize - slotBytes
+	for i := 0; i < int(p.count); i++ {
+		binary.LittleEndian.PutUint16(dst[slotStart+i*2:], p.slots[i])
+	}
+
+	// Clear gap between cell data end and slot directory start.
+	clear(dst[pageHeaderSize+n : slotStart])
 }
 
 // decodePage reads a page from a byte slice.
@@ -211,11 +224,22 @@ func decodePage(id pageID, buf []byte) *page {
 	if len(buf) < pageHeaderSize {
 		panic(fmt.Sprintf("talon: page buffer too small: %d", len(buf)))
 	}
+	count := int(binary.LittleEndian.Uint16(buf[2:4]))
+	slotBytes := count * 2
+
+	// Parse slot directory from the tail of the page.
+	slotStart := len(buf) - slotBytes
+	slots := make([]uint16, count)
+	for i := 0; i < count; i++ {
+		slots[i] = binary.LittleEndian.Uint16(buf[slotStart+i*2:])
+	}
+
 	return &page{
 		id:       id,
 		flags:    binary.LittleEndian.Uint16(buf[0:2]),
 		count:    binary.LittleEndian.Uint16(buf[2:4]),
 		next:     pageID(binary.LittleEndian.Uint64(buf[8:16])),
-		cellData: buf[pageHeaderSize:], // alias buf, no copy
+		cellData: buf[pageHeaderSize:slotStart], // alias buf, excludes slot directory
+		slots:    slots,
 	}
 }

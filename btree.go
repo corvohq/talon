@@ -92,77 +92,68 @@ func searchInternalRaw(cellData []byte, count int, key []byte) pageID {
 }
 
 // searchInternalRawIdx is like searchInternalRaw but also returns the cell index.
-// Used by insert to record the path for splits without allocating *page structs.
+// Uses binary search on the embedded slot directory at the page tail.
+// Internal cell format: [child_pgid:8][key_len:2][key_data...].
+// The last cell is always the rightmost child (key_len == 0).
 func searchInternalRawIdx(cellData []byte, count int, key []byte) (int, pageID) {
-	off := 0
-	for i := 0; i < count; i++ {
-		child := pageID(binary.LittleEndian.Uint64(cellData[off:]))
-		kl := int(binary.LittleEndian.Uint16(cellData[off+8:]))
+	slotBase := len(cellData) - count*2
 
+	// Binary search over cells [0, count-1). The last cell is the rightmost
+	// child (no key), so we exclude it from the search.
+	lo, hi := 0, count-1
+	for lo < hi {
+		mid := (lo + hi) / 2
+		o := int(binary.LittleEndian.Uint16(cellData[slotBase+mid*2:]))
+		kl := int(binary.LittleEndian.Uint16(cellData[o+8:]))
 		if kl == 0 {
-			return i, child // rightmost child
+			// Rightmost child in middle — shouldn't happen if last cell is
+			// always rightmost, but defensive.
+			hi = mid
+			continue
 		}
-
-		k := cellData[off+10 : off+10+kl]
+		k := cellData[o+10 : o+10+kl]
 		if bytes.Compare(key, k) < 0 {
-			return i, child
+			hi = mid
+		} else {
+			lo = mid + 1
 		}
-		off += 10 + kl
 	}
-	panic("searchInternalRawIdx: fell through without finding child")
+
+	o := int(binary.LittleEndian.Uint16(cellData[slotBase+lo*2:]))
+	child := pageID(binary.LittleEndian.Uint64(cellData[o:]))
+	return lo, child
 }
 
 // rawInternalCellKey returns the key of cell at index idx from raw internal
-// cell bytes. Returns nil for the rightmost child (key_len == 0).
-// Internal cell format: [child_pgid:8][key_len:2][key_data...].
-// Zero allocations — returns a sub-slice of cellData.
+// cell bytes using the slot directory. Returns nil for the rightmost child
+// (key_len == 0). O(1) via slot lookup.
 func rawInternalCellKey(cellData []byte, count, idx int) []byte {
-	off := 0
-	for i := 0; i < count; i++ {
-		kl := int(binary.LittleEndian.Uint16(cellData[off+8:]))
-		if i == idx {
-			if kl == 0 {
-				return nil
-			}
-			return cellData[off+10 : off+10+kl]
-		}
-		if kl == 0 {
-			break // rightmost, no more cells
-		}
-		off += 10 + kl
+	slotBase := len(cellData) - count*2
+	o := int(binary.LittleEndian.Uint16(cellData[slotBase+idx*2:]))
+	kl := int(binary.LittleEndian.Uint16(cellData[o+8:]))
+	if kl == 0 {
+		return nil
 	}
-	panic(fmt.Sprintf("rawInternalCellKey: index %d out of range (count=%d)", idx, count))
+	return cellData[o+10 : o+10+kl]
 }
 
 // searchLeafRaw finds the value for key in raw leaf cell bytes using binary
-// search. Leaf cell format: [key_len:2][val_len:2][key_data...][val_data...].
+// search on the embedded slot directory at the page tail.
+// Leaf cell format: [key_len:2][val_len:2][key_data...][val_data...].
 // Zero allocations except for the returned value copy.
 func searchLeafRaw(cellData []byte, count int, key []byte, vl *valueLog) []byte {
-	// Build offset table for binary search. Stack-allocated for zero heap alloc.
-	const maxCells = 512
-	if count > maxCells {
-		panic(fmt.Sprintf("talon: leaf has too many cells: %d", count))
+	if count == 0 {
+		return nil
 	}
 
-	var offsets [maxCells]uint16
-	off := 0
-	for i := 0; i < count; i++ {
-		offsets[i] = uint16(off)
-		kl := int(binary.LittleEndian.Uint16(cellData[off:]))
-		vLen := binary.LittleEndian.Uint16(cellData[off+2:])
-		off += 4 + kl
-		if vLen == valLenVlog {
-			off += vlogPtrSize
-		} else {
-			off += int(vLen)
-		}
-	}
+	// Slot directory is at the tail of cellData: count × uint16 offsets.
+	slotBase := len(cellData) - count*2
 
-	// Binary search for key.
+	// Binary search for key using pre-computed slot offsets.
 	lo, hi := 0, count
 	for lo < hi {
 		mid := (lo + hi) / 2
-		o := int(offsets[mid])
+		o := int(binary.LittleEndian.Uint16(cellData[slotBase+mid*2:]))
 		kl := int(binary.LittleEndian.Uint16(cellData[o:]))
 		k := cellData[o+4 : o+4+kl]
 		if bytes.Compare(k, key) < 0 {
@@ -177,7 +168,7 @@ func searchLeafRaw(cellData []byte, count int, key []byte, vl *valueLog) []byte 
 	}
 
 	// Check exact match.
-	o := int(offsets[lo])
+	o := int(binary.LittleEndian.Uint16(cellData[slotBase+lo*2:]))
 	kl := int(binary.LittleEndian.Uint16(cellData[o:]))
 	k := cellData[o+4 : o+4+kl]
 	if !bytes.Equal(k, key) {
@@ -472,11 +463,12 @@ func (t *btree) bulkInsert(mutations []mutation) {
 		// split point exists, because the valid range [total-capacity, capacity]
 		// has width 2*capacity - total ≥ maxCell, so at least one cell
 		// boundary falls within it.
+		// Each cell costs its data size + 2 bytes for the slot directory entry.
 		capacity := t.pageSize - pageHeaderSize
 		usedBytes := 0
 		maxCell := 0
 		for _, c := range cells {
-			s := leafCellSize(len(c.key), len(c.value), c.isVlog)
+			s := leafCellSize(len(c.key), len(c.value), c.isVlog) + 2
 			usedBytes += s
 			if s > maxCell {
 				maxCell = s
@@ -497,7 +489,7 @@ func (t *btree) bulkInsert(mutations []mutation) {
 			if m.value == nil && !m.isVlog {
 				// Delete.
 				if insertIdx < len(cells) && bytes.Equal(cells[insertIdx].key, mk) {
-					usedBytes -= leafCellSize(len(cells[insertIdx].key), len(cells[insertIdx].value), cells[insertIdx].isVlog)
+					usedBytes -= leafCellSize(len(cells[insertIdx].key), len(cells[insertIdx].value), cells[insertIdx].isVlog) + 2
 					cells = append(cells[:insertIdx], cells[insertIdx+1:]...)
 					modified = true
 				}
@@ -510,15 +502,16 @@ func (t *btree) bulkInsert(mutations []mutation) {
 					vlogOff: m.vlogOff,
 					vlogLen: m.vlogLen,
 				}
-				newCellSize := leafCellSize(len(m.key), len(m.value), m.isVlog)
+				newCellSize := leafCellSize(len(m.key), len(m.value), m.isVlog) + 2
 				if newCellSize > maxCell {
 					maxCell = newCellSize
 				}
 				budget := 2*capacity - maxCell
 
 				if insertIdx < len(cells) && bytes.Equal(cells[insertIdx].key, mk) {
-					// Update existing — adjust size.
-					usedBytes -= leafCellSize(len(cells[insertIdx].key), len(cells[insertIdx].value), cells[insertIdx].isVlog)
+					// Update existing — adjust size (no slot change, same count).
+					oldSize := leafCellSize(len(cells[insertIdx].key), len(cells[insertIdx].value), cells[insertIdx].isVlog) + 2
+					usedBytes -= oldSize
 					usedBytes += newCellSize
 					cells[insertIdx] = newCell
 					// Budget check: updates can grow values, pushing past the
@@ -745,7 +738,7 @@ func (t *btree) splitLeaf(p *page) ([]byte, *page) {
 	capacity := t.pageSize - pageHeaderSize
 	totalBytes := 0
 	for _, c := range cells {
-		totalBytes += leafCellSize(len(c.key), len(c.value), c.isVlog)
+		totalBytes += leafCellSize(len(c.key), len(c.value), c.isVlog) + 2
 	}
 
 	// Find byte-balanced split: walk cells accumulating left bytes,
@@ -756,7 +749,7 @@ func (t *btree) splitLeaf(p *page) ([]byte, *page) {
 	mid := 1
 	bestDist := totalBytes
 	for i := 0; i < len(cells)-1; i++ {
-		leftBytes += leafCellSize(len(cells[i].key), len(cells[i].value), cells[i].isVlog)
+		leftBytes += leafCellSize(len(cells[i].key), len(cells[i].value), cells[i].isVlog) + 2
 		rightBytes := totalBytes - leftBytes
 		if leftBytes > capacity || rightBytes > capacity {
 			continue
@@ -811,7 +804,7 @@ func (t *btree) splitInternal(p *page) ([]byte, *page) {
 	}
 
 	capacity := t.pageSize - pageHeaderSize
-	rightmostSize := internalCellSize(0) // 10 bytes for nil-key rightmost child
+	rightmostSize := internalCellSize(0) + 2 // 10 bytes for nil-key rightmost child + slot
 
 	// Find byte-balanced split point.
 	// Left = cells[:mid] + rightmost child. Right = cells[mid+1:].
@@ -821,11 +814,11 @@ func (t *btree) splitInternal(p *page) ([]byte, *page) {
 	for m := 1; m < len(cells)-1; m++ {
 		leftBytes := rightmostSize
 		for i := 0; i < m; i++ {
-			leftBytes += internalCellSize(len(cells[i].key))
+			leftBytes += internalCellSize(len(cells[i].key)) + 2
 		}
 		rightBytes := 0
 		for i := m + 1; i < len(cells); i++ {
-			rightBytes += internalCellSize(len(cells[i].key))
+			rightBytes += internalCellSize(len(cells[i].key)) + 2
 		}
 		if leftBytes > capacity || rightBytes > capacity {
 			continue
@@ -956,12 +949,15 @@ func (t *btree) encodeLeafCells(p *page, cells []leafCell) {
 		maxSize += leafCellSize(len(c.key), len(c.value), c.isVlog)
 	}
 	buf := make([]byte, maxSize)
+	slots := make([]uint16, len(cells))
 	off := 0
-	for _, c := range cells {
+	for i, c := range cells {
+		slots[i] = uint16(off)
 		n := encodeLeafCell(buf[off:], c.key, c.value, c.isVlog, c.vlogOff, c.vlogLen)
 		off += n
 	}
 	p.cellData = buf[:off]
+	p.slots = slots
 }
 
 func (t *btree) parseInternalCells(p *page) []internalCell {
@@ -981,17 +977,20 @@ func (t *btree) encodeInternalCells(p *page, cells []internalCell) {
 		maxSize += internalCellSize(len(c.key))
 	}
 	buf := make([]byte, maxSize)
+	slots := make([]uint16, len(cells))
 	off := 0
-	for _, c := range cells {
+	for i, c := range cells {
+		slots[i] = uint16(off)
 		n := encodeInternalCell(buf[off:], c.child, c.key)
 		off += n
 	}
 	p.cellData = buf[:off]
+	p.slots = slots
 }
 
-// pageUsed returns the number of bytes used by cells in a page.
+// pageUsed returns the number of bytes used by cells + slot directory in a page.
 func (t *btree) pageUsed(p *page) int {
-	return len(p.cellData)
+	return len(p.cellData) + int(p.count)*2
 }
 
 // --- Iterator ---
@@ -1000,18 +999,25 @@ func (t *btree) pageUsed(p *page) int {
 // Uses zero-copy mmap reads when available (the caller holds db.mu.RLock,
 // so mmap pages are stable). Falls back to allocating reads when mmap is
 // unavailable (e.g. FaultFS).
+//
+// Two page-level optimizations minimize per-key work:
+//   - Streaming cell offset: tracks the current byte offset in cellData,
+//     advancing past each cell on Next(). No offset table is needed for
+//     sequential iteration (only built once on First() for binary search).
+//   - Page-level bounds: on entering a new leaf, checks the last key against
+//     upper. If the entire page is in range, per-key bounds checks are skipped.
 type treeIterator struct {
 	tree  *btree
 	vlog  *valueLog
 	lower []byte
 	upper []byte
 
-	// Zero-copy mmap path: raw page bytes + cell offset table.
-	raw      []byte         // current leaf page raw bytes (mmap alias)
-	offsets  []uint16       // cell start offsets within cellData
-	cellData []byte         // raw[pageHeaderSize:]
-	nextPgID pageID         // next leaf page ID from header
-	useMmap  bool           // true if using zero-copy path
+	// Zero-copy mmap path: streaming cell offsets.
+	cellData     []byte // raw leaf page bytes after header (mmap alias)
+	cellOff      int    // byte offset of current cell in cellData
+	nextPgID     pageID // next leaf page ID from header
+	useMmap      bool   // true if using zero-copy path
+	pageInBounds bool   // true if last key on page < upper (skip per-key check)
 
 	// Fallback allocating path.
 	page  *page
@@ -1040,14 +1046,13 @@ func (it *treeIterator) First() bool {
 			flags := binary.LittleEndian.Uint16(raw[0:2])
 			count := int(binary.LittleEndian.Uint16(raw[2:4]))
 			if flags == pageTypeLeaf {
-				it.setRawLeaf(raw, count)
-				it.idx = it.rawSearchIdx(it.lower)
+				it.initRawLeaf(raw, count)
+				it.seekTo(it.lower)
 				return it.advance()
 			}
 			pgid = searchInternalRaw(raw[pageHeaderSize:], count, it.lower)
 			raw = it.tree.file.readPageRaw(pgid)
 			if raw == nil {
-				// mmap became unavailable mid-walk, fall back.
 				it.useMmap = false
 				break
 			}
@@ -1068,40 +1073,47 @@ func (it *treeIterator) First() bool {
 	return it.advance()
 }
 
-// setRawLeaf sets up the zero-copy leaf state from raw mmap bytes.
-func (it *treeIterator) setRawLeaf(raw []byte, count int) {
-	it.raw = raw
+// initRawLeaf sets up zero-copy leaf state and checks page-level bounds.
+func (it *treeIterator) initRawLeaf(raw []byte, count int) {
 	it.count = count
 	it.nextPgID = pageID(binary.LittleEndian.Uint64(raw[8:16]))
 	it.cellData = raw[pageHeaderSize:]
+	it.cellOff = 0
+	it.idx = 0
 
-	// Build offset table for O(1) cell access.
-	if cap(it.offsets) < count {
-		it.offsets = make([]uint16, count)
-	} else {
-		it.offsets = it.offsets[:count]
-	}
-	off := 0
-	for i := 0; i < count; i++ {
-		it.offsets[i] = uint16(off)
-		kl := int(binary.LittleEndian.Uint16(it.cellData[off:]))
-		vLen := binary.LittleEndian.Uint16(it.cellData[off+2:])
-		off += 4 + kl
-		if vLen == valLenVlog {
-			off += vlogPtrSize
-		} else {
-			off += int(vLen)
+	// Page-level bounds check: if the last key < upper, every key on
+	// this page is in range. Skip per-key bytes.Compare entirely.
+	it.pageInBounds = false
+	if it.upper != nil && count > 0 {
+		// Jump to last cell via slot directory — O(1).
+		slotBase := len(it.cellData) - count*2
+		lastOff := int(binary.LittleEndian.Uint16(it.cellData[slotBase+(count-1)*2:]))
+		lastKL := int(binary.LittleEndian.Uint16(it.cellData[lastOff:]))
+		lastKey := it.cellData[lastOff+4 : lastOff+4+lastKL]
+		if bytes.Compare(lastKey, it.upper) < 0 {
+			it.pageInBounds = true
 		}
+	} else if it.upper == nil {
+		it.pageInBounds = true // no upper bound — always in range
 	}
 }
 
-// rawSearchIdx returns the index where key would be found using binary search
-// on raw mmap bytes. Zero allocations.
-func (it *treeIterator) rawSearchIdx(key []byte) int {
+// seekTo positions the iterator at the first key >= target using binary search
+// on the embedded slot directory. O(log n) with zero allocations.
+func (it *treeIterator) seekTo(key []byte) {
+	if key == nil || it.count == 0 {
+		it.idx = 0
+		it.cellOff = 0
+		return
+	}
+
+	slotBase := len(it.cellData) - it.count*2
+
+	// Binary search using embedded slots.
 	lo, hi := 0, it.count
 	for lo < hi {
 		mid := (lo + hi) / 2
-		o := int(it.offsets[mid])
+		o := int(binary.LittleEndian.Uint16(it.cellData[slotBase+mid*2:]))
 		kl := int(binary.LittleEndian.Uint16(it.cellData[o:]))
 		k := it.cellData[o+4 : o+4+kl]
 		if bytes.Compare(k, key) < 0 {
@@ -1110,31 +1122,29 @@ func (it *treeIterator) rawSearchIdx(key []byte) int {
 			hi = mid
 		}
 	}
-	return lo
-}
 
-// rawKey returns the key at index i from raw mmap bytes. Zero allocations.
-func (it *treeIterator) rawKey(i int) []byte {
-	o := int(it.offsets[i])
-	kl := int(binary.LittleEndian.Uint16(it.cellData[o:]))
-	return it.cellData[o+4 : o+4+kl]
-}
-
-// rawValue returns the value at index i, reading from vlog if needed.
-func (it *treeIterator) rawValue(i int) []byte {
-	o := int(it.offsets[i])
-	kl := int(binary.LittleEndian.Uint16(it.cellData[o:]))
-	vLen := binary.LittleEndian.Uint16(it.cellData[o+2:])
-	valOff := o + 4 + kl
-	if vLen == valLenVlog {
-		voff := binary.LittleEndian.Uint64(it.cellData[valOff:])
-		vlen := binary.LittleEndian.Uint32(it.cellData[valOff+8:])
-		return it.vlog.read(voff, vlen)
+	it.idx = lo
+	if lo < it.count {
+		it.cellOff = int(binary.LittleEndian.Uint16(it.cellData[slotBase+lo*2:]))
 	}
-	return it.cellData[valOff : valOff+int(vLen)]
+}
+
+// skipCell advances cellOff past the current cell.
+func (it *treeIterator) skipCell() {
+	kl := int(binary.LittleEndian.Uint16(it.cellData[it.cellOff:]))
+	vLen := binary.LittleEndian.Uint16(it.cellData[it.cellOff+2:])
+	it.cellOff += 4 + kl
+	if vLen == valLenVlog {
+		it.cellOff += vlogPtrSize
+	} else {
+		it.cellOff += int(vLen)
+	}
 }
 
 func (it *treeIterator) Next() bool {
+	if it.useMmap {
+		it.skipCell()
+	}
 	it.idx++
 	return it.advance()
 }
@@ -1142,9 +1152,16 @@ func (it *treeIterator) Next() bool {
 func (it *treeIterator) advance() bool {
 	for {
 		if it.idx < it.count {
+			if it.pageInBounds {
+				// Entire page is within [lower, upper) — no per-key check needed.
+				it.valid = true
+				return true
+			}
+			// Check upper bound on this key.
 			var key []byte
 			if it.useMmap {
-				key = it.rawKey(it.idx)
+				kl := int(binary.LittleEndian.Uint16(it.cellData[it.cellOff:]))
+				key = it.cellData[it.cellOff+4 : it.cellOff+4+kl]
 			} else {
 				key = it.cells[it.idx].key
 			}
@@ -1165,8 +1182,7 @@ func (it *treeIterator) advance() bool {
 			raw := it.tree.file.readPageRaw(it.nextPgID)
 			if raw != nil {
 				count := int(binary.LittleEndian.Uint16(raw[2:4]))
-				it.setRawLeaf(raw, count)
-				it.idx = 0
+				it.initRawLeaf(raw, count)
 				continue
 			}
 			// mmap unavailable — fall back to allocating for this page.
@@ -1195,7 +1211,8 @@ func (it *treeIterator) Valid() bool { return it.valid }
 func (it *treeIterator) Key() []byte {
 	assert(it.valid, "iterator: Key called on invalid iterator")
 	if it.useMmap {
-		return it.rawKey(it.idx)
+		kl := int(binary.LittleEndian.Uint16(it.cellData[it.cellOff:]))
+		return it.cellData[it.cellOff+4 : it.cellOff+4+kl]
 	}
 	return it.cells[it.idx].key
 }
@@ -1203,7 +1220,15 @@ func (it *treeIterator) Key() []byte {
 func (it *treeIterator) Value() []byte {
 	assert(it.valid, "iterator: Value called on invalid iterator")
 	if it.useMmap {
-		return it.rawValue(it.idx)
+		kl := int(binary.LittleEndian.Uint16(it.cellData[it.cellOff:]))
+		vLen := binary.LittleEndian.Uint16(it.cellData[it.cellOff+2:])
+		valOff := it.cellOff + 4 + kl
+		if vLen == valLenVlog {
+			voff := binary.LittleEndian.Uint64(it.cellData[valOff:])
+			vlen := binary.LittleEndian.Uint32(it.cellData[valOff+8:])
+			return it.vlog.read(voff, vlen)
+		}
+		return it.cellData[valOff : valOff+int(vLen)]
 	}
 	cell := it.cells[it.idx]
 	if cell.isVlog {
@@ -1214,9 +1239,7 @@ func (it *treeIterator) Value() []byte {
 
 func (it *treeIterator) Close() {
 	it.valid = false
-	it.raw = nil
 	it.cellData = nil
-	it.offsets = nil
 	it.page = nil
 	it.cells = nil
 }

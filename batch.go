@@ -155,6 +155,9 @@ func (b *Batch) sortedSearch(key []byte) int {
 // last sort) with reverse linear scan, then checks the sorted cache with
 // binary search. This avoids triggering a re-sort on every Get while
 // keeping lookup fast for large batches.
+//
+// The returned slice is valid until Commit or Close. It may alias internal
+// batch memory (arena) — callers must copy if they need to retain it.
 func (b *Batch) Get(key []byte) []byte {
 	if b.committed {
 		panic("talon: batch: Get called after Commit")
@@ -169,7 +172,7 @@ func (b *Batch) Get(key []byte) []byte {
 					if b.writes[i].value == nil {
 						return nil // explicitly deleted after range delete
 					}
-					return copyBytes(b.writes[i].value)
+					return b.writes[i].value
 				}
 			}
 			return nil // deleted by range
@@ -187,7 +190,7 @@ func (b *Batch) Get(key []byte) []byte {
 			if b.writes[i].value == nil {
 				return nil
 			}
-			return copyBytes(b.writes[i].value)
+			return b.writes[i].value
 		}
 	}
 
@@ -198,7 +201,7 @@ func (b *Batch) Get(key []byte) []byte {
 			if b.sorted[idx].value == nil {
 				return nil
 			}
-			return copyBytes(b.sorted[idx].value)
+			return b.sorted[idx].value
 		}
 	} else if b.sortedAt > 0 {
 		// No sorted cache but sortedAt > 0 shouldn't happen, fall through.
@@ -208,11 +211,25 @@ func (b *Batch) Get(key []byte) []byte {
 				if b.writes[i].value == nil {
 					return nil
 				}
-				return copyBytes(b.writes[i].value)
+				return b.writes[i].value
 			}
 		}
 	}
 
+	return b.db.Get(key)
+}
+
+// DirectGet reads the value for key directly from the committed tree,
+// bypassing the batch overlay entirely. Use this when the key is known
+// to NOT have been written in the current batch (e.g., reading a job
+// header that was written by a previous, already-committed batch).
+//
+// This avoids the O(k) unsorted tail scan and O(log n) sorted cache
+// lookup that Batch.Get performs on every call.
+func (b *Batch) DirectGet(key []byte) []byte {
+	if b.committed {
+		panic("talon: batch: DirectGet called after Commit")
+	}
 	return b.db.Get(key)
 }
 
