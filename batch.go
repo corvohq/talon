@@ -22,8 +22,10 @@ type Batch struct {
 	// incrementally rather than re-sorting the entire slice.
 	sorted   []mutation
 	sortedAt int // number of writes incorporated into sorted
-	// mergeBuf is a reusable buffer for merge operations to reduce GC pressure.
+	// mergeBuf is a reusable buffer for sorting new writes.
 	mergeBuf []mutation
+	// mergeOut is a reusable buffer for merge output, swapped with sorted.
+	mergeOut []mutation
 	// arena is a contiguous byte buffer for key/value copies.
 	// Reduces per-mutation heap allocations to a single growing buffer.
 	arena []byte
@@ -86,33 +88,37 @@ func (b *Batch) ensureSorted() {
 	b.mergeBuf = dedupMutations(b.mergeBuf)
 
 	// Forward merge sorted (old) + mergeBuf (new writes).
-	// We need a separate output buffer — can't reuse either input's backing
-	// array because the forward merge may write ahead of the read position.
+	// Reuse mergeOut buffer to avoid allocation; swap with sorted after merge.
 	oldSorted := b.sorted
 	newWrites := b.mergeBuf
 	mergedLen := len(oldSorted) + len(newWrites)
 
-	out := make([]mutation, 0, mergedLen)
+	if cap(b.mergeOut) >= mergedLen {
+		b.mergeOut = b.mergeOut[:0]
+	} else {
+		b.mergeOut = make([]mutation, 0, mergedLen)
+	}
 
 	i, j := 0, 0
 	for i < len(oldSorted) && j < len(newWrites) {
 		cmp := bytes.Compare(oldSorted[i].key, newWrites[j].key)
 		if cmp < 0 {
-			out = append(out, oldSorted[i])
+			b.mergeOut = append(b.mergeOut, oldSorted[i])
 			i++
 		} else if cmp > 0 {
-			out = append(out, newWrites[j])
+			b.mergeOut = append(b.mergeOut, newWrites[j])
 			j++
 		} else {
-			out = append(out, newWrites[j]) // new write wins
+			b.mergeOut = append(b.mergeOut, newWrites[j]) // new write wins
 			i++
 			j++
 		}
 	}
-	out = append(out, oldSorted[i:]...)
-	out = append(out, newWrites[j:]...)
+	b.mergeOut = append(b.mergeOut, oldSorted[i:]...)
+	b.mergeOut = append(b.mergeOut, newWrites[j:]...)
 
-	b.sorted = out
+	// Swap: mergeOut becomes sorted, old sorted becomes next mergeOut.
+	b.sorted, b.mergeOut = b.mergeOut, b.sorted
 	b.sortedAt = len(b.writes)
 }
 
@@ -367,6 +373,7 @@ func (b *Batch) Close() {
 	b.writes = nil
 	b.deleteRanges = nil
 	b.sorted = nil
+	b.mergeOut = nil
 	b.sortedAt = 0
 	b.committed = true
 }
