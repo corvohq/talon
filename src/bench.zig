@@ -21,25 +21,34 @@ fn print(comptime fmt: []const u8, args: anytype) void {
     std.fs.File.stdout().writeAll(msg) catch {};
 }
 
-pub fn main() !void {
-    print("talon-zig benchmarks (ReleaseFast)\n", .{});
+fn header(label: []const u8) void {
+    print("\n{s}\n", .{label});
     print("{s:<30} {s:>12} {s:>12} {s:>12}\n", .{ "benchmark", "ops", "ns/op", "ops/sec" });
     print("{s}\n", .{"-" ** 70});
-
-    try benchInsert();
-    try benchBatchInsert100();
-    try benchGet();
-    try benchScan();
-    try benchApplyPipeline();
 }
 
-fn benchInsert() !void {
-    const n: usize = 50_000;
+pub fn main() !void {
+    print("talon-zig benchmarks (ReleaseFast)\n", .{});
+
+    header("=== sync: false (no durability) ===");
+    try benchInsert(50_000, false);
+    try benchBatchInsert100(1_000, false);
+    try benchGet(false);
+    try benchScan(false);
+    try benchApplyPipeline(500, false);
+
+    header("=== sync: true (io_uring fdatasync) ===");
+    try benchInsert(5_000, true);
+    try benchBatchInsert100(200, true);
+    try benchApplyPipeline(100, true);
+}
+
+fn benchInsert(n: usize, sync: bool) !void {
     const db_path = "/tmp/talon-zig-bench-insert.db";
     defer cleanup(db_path);
     cleanup(db_path);
 
-    const db = try talon.DB.open(allocator, db_path, .{});
+    const db = try talon.DB.open(allocator, db_path, .{ .sync = sync });
     defer db.close();
 
     var key_buf: [32]u8 = undefined;
@@ -58,15 +67,14 @@ fn benchInsert() !void {
     printResult("Insert", n, elapsed);
 }
 
-fn benchBatchInsert100() !void {
-    const batches: usize = 1_000;
+fn benchBatchInsert100(batches: usize, sync: bool) !void {
     const per_batch: usize = 100;
     const total_ops = batches * per_batch;
     const db_path = "/tmp/talon-zig-bench-batch100.db";
     defer cleanup(db_path);
     cleanup(db_path);
 
-    const db = try talon.DB.open(allocator, db_path, .{});
+    const db = try talon.DB.open(allocator, db_path, .{ .sync = sync });
     defer db.close();
 
     var key_buf: [32]u8 = undefined;
@@ -88,14 +96,14 @@ fn benchBatchInsert100() !void {
     printResult("BatchInsert100", total_ops, elapsed);
 }
 
-fn benchGet() !void {
+fn benchGet(sync: bool) !void {
     const population: usize = 100_000;
     const reads: usize = 500_000;
     const db_path = "/tmp/talon-zig-bench-get.db";
     defer cleanup(db_path);
     cleanup(db_path);
 
-    const db = try talon.DB.open(allocator, db_path, .{});
+    const db = try talon.DB.open(allocator, db_path, .{ .sync = sync });
     defer db.close();
 
     var key_buf: [32]u8 = undefined;
@@ -130,14 +138,14 @@ fn benchGet() !void {
     printResult("Get", reads, elapsed);
 }
 
-fn benchScan() !void {
+fn benchScan(sync: bool) !void {
     const population: usize = 100_000;
     const scans: usize = 10_000;
     const db_path = "/tmp/talon-zig-bench-scan.db";
     defer cleanup(db_path);
     cleanup(db_path);
 
-    const db = try talon.DB.open(allocator, db_path, .{});
+    const db = try talon.DB.open(allocator, db_path, .{ .sync = sync });
     defer db.close();
 
     var key_buf: [32]u8 = undefined;
@@ -181,12 +189,12 @@ fn benchScan() !void {
     printResult("Scan(100 keys)", scans, elapsed);
 }
 
-fn benchApplyPipeline() !void {
+fn benchApplyPipeline(iterations: usize, sync: bool) !void {
     const db_path = "/tmp/talon-zig-bench-pipeline.db";
     defer cleanup(db_path);
     cleanup(db_path);
 
-    const db = try talon.DB.open(allocator, db_path, .{});
+    const db = try talon.DB.open(allocator, db_path, .{ .sync = sync });
     defer db.close();
 
     var key_buf: [32]u8 = undefined;
@@ -204,7 +212,6 @@ fn benchApplyPipeline() !void {
         db.closeBatch(b);
     }
 
-    const iterations: usize = 500;
     const ops_per_batch: usize = 64;
     var lower_buf: [32]u8 = undefined;
     var upper_buf: [32]u8 = undefined;

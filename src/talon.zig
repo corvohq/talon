@@ -1,12 +1,14 @@
-//! Talon-Zig: A purpose-built B+ tree storage engine for Raft-backed systems.
+//! Talon-Zig: A purpose-built B+ tree storage engine.
 //!
 //! Zero-alloc read path through mmap. Single writer + concurrent readers via RwLock.
 //! No WAL, no LSM compaction, no MVCC, no bloom filters.
+//! Optional io_uring-backed sync for single-node durability.
 //!
 //! TigerStyle: assertions verify invariants at every mutation boundary.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
@@ -53,6 +55,9 @@ pub const Options = struct {
     inline_threshold: usize = default_inline_threshold,
     grow_bytes: u64 = default_grow_bytes,
     check_invariants: bool = false,
+    /// Enable fdatasync on commit for crash safety without replication.
+    /// Not needed when a replication protocol (e.g. primary-backup) provides durability.
+    sync: bool = false,
 };
 
 // ============================================================================
@@ -608,6 +613,7 @@ const DbFile = struct {
         const offset: u64 = @intCast(slot * self.page_size);
         pwriteAll(self.file, self.meta_write_buf[0..meta_size], offset) catch @panic("talon: meta write failed");
     }
+
 
     fn allocPage(self: *DbFile) u64 {
         const id = self.meta.page_count;
@@ -2165,6 +2171,14 @@ pub const Batch = struct {
             }
         }
 
+        // Sync protocol: data pages must be durable before meta commit.
+        // Meta page is the commit point — if we crash after meta write,
+        // the new meta references pages that must already be on disk.
+        // io_uring: parallel fdatasync of data + vlog in one syscall.
+        if (self.db.opts.sync) {
+            self.db.syncDataAndVlog();
+        }
+
         // Write meta
         self.db.file.meta.root = self.db.tree.root;
         self.db.file.meta.vlog_size = @intCast(self.db.vlog.size);
@@ -2172,8 +2186,10 @@ pub const Batch = struct {
         const slot: usize = @intCast(self.db.file.meta.tx_id % 2);
         self.db.file.writeMetaPage(slot, &self.db.file.meta);
 
-        // No remap needed: Linux pwrite/mmap on same fd are coherent.
-        // remapFile() is called in grow() when the file size changes.
+        // Make meta durable so recovery always finds a valid commit point.
+        if (self.db.opts.sync) {
+            self.db.syncMeta();
+        }
 
         // Invariant checking
         if (self.db.opts.check_invariants) {
@@ -2475,6 +2491,9 @@ pub const DB = struct {
     // TigerStyle: pre-allocated write arena backing buffer — reused every commit
     write_buf: []u8 = &.{},
 
+    // io_uring ring for async fdatasync when sync=true
+    ring: ?linux.IoUring = null,
+
     pub fn open(allocator: Allocator, path: []const u8, opts: Options) !*DB {
         const o = opts;
         if (o.page_size < 4096 or o.page_size & (o.page_size - 1) != 0)
@@ -2491,6 +2510,12 @@ pub const DB = struct {
 
         const write_buf = try allocator.alloc(u8, write_arena_size);
 
+        // Initialize io_uring for sync mode (4 SQEs: 2 fdatasync + meta write + fdatasync)
+        var ring: ?linux.IoUring = null;
+        if (o.sync) {
+            ring = linux.IoUring.init(4, 0) catch @panic("talon: io_uring init failed");
+        }
+
         const db = try allocator.create(DB);
         db.* = .{
             .allocator = allocator,
@@ -2499,9 +2524,48 @@ pub const DB = struct {
             .vlog = vlog,
             .opts = o,
             .write_buf = write_buf,
+            .ring = ring,
         };
         db.tree = BTree.init(&db.file, o.page_size, allocator);
         return db;
+    }
+
+    /// Submit parallel fdatasync for data file and vlog via io_uring.
+    /// Single submit_and_wait syscall for both fsyncs.
+    fn syncDataAndVlog(self: *DB) void {
+        var ring = &(self.ring.?);
+
+        // Queue fdatasync for data file
+        _ = ring.fsync(0, self.file.file.handle, linux.IORING_FSYNC_DATASYNC) catch
+            @panic("talon: io_uring queue fsync failed");
+
+        // Queue fdatasync for vlog (runs in parallel with data fsync)
+        _ = ring.fsync(1, self.vlog.file.handle, linux.IORING_FSYNC_DATASYNC) catch
+            @panic("talon: io_uring queue fsync failed");
+
+        // One syscall, wait for both completions
+        _ = ring.submit_and_wait(2) catch @panic("talon: io_uring submit failed");
+
+        // Drain CQEs
+        var cqes: [2]linux.io_uring_cqe = undefined;
+        _ = ring.copy_cqes(&cqes, 2) catch @panic("talon: io_uring cqe read failed");
+        for (&cqes) |*cqe| {
+            if (cqe.res < 0) @panic("talon: io_uring fsync failed");
+        }
+    }
+
+    /// Submit fdatasync for data file only (meta commit point).
+    fn syncMeta(self: *DB) void {
+        var ring = &(self.ring.?);
+
+        _ = ring.fsync(0, self.file.file.handle, linux.IORING_FSYNC_DATASYNC) catch
+            @panic("talon: io_uring queue meta fsync failed");
+
+        _ = ring.submit_and_wait(1) catch @panic("talon: io_uring submit failed");
+
+        var cqes: [1]linux.io_uring_cqe = undefined;
+        _ = ring.copy_cqes(&cqes, 1) catch @panic("talon: io_uring cqe read failed");
+        if (cqes[0].res < 0) @panic("talon: io_uring meta fsync failed");
     }
 
     pub fn getOwned(self: *DB, allocator: Allocator, key_in: []const u8) ?[]u8 {
@@ -2610,6 +2674,7 @@ pub const DB = struct {
         self.tree.deinit();
         self.file.close();
         self.vlog.close();
+        if (self.ring) |*ring| ring.deinit();
         if (self.write_buf.len > 0) self.allocator.free(self.write_buf);
         const alloc = self.allocator;
         self.rwlock.unlock();
