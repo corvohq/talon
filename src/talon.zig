@@ -601,11 +601,12 @@ const DbFile = struct {
 
     fn writeMetaPage(self: *DbFile, slot: usize, m: *const Meta) void {
         assert(slot <= 1);
-        // TigerStyle: reuse pre-allocated buffer, zero allocation per commit
-        @memset(self.meta_write_buf, 0);
+        // TigerStyle: only write 64 bytes (meta_size), not the full page.
+        // Pre-allocated buffer, zero allocation per commit.
+        @memset(self.meta_write_buf[0..meta_size], 0);
         encodeMetaInto(self.meta_write_buf, m);
         const offset: u64 = @intCast(slot * self.page_size);
-        pwriteAll(self.file, self.meta_write_buf, offset) catch @panic("talon: meta write failed");
+        pwriteAll(self.file, self.meta_write_buf[0..meta_size], offset) catch @panic("talon: meta write failed");
     }
 
     fn allocPage(self: *DbFile) u64 {
@@ -1897,6 +1898,62 @@ pub const Batch = struct {
         return self.db.getInternal(key);
     }
 
+    /// Zero-alloc batch get: copies value into caller's fixed buffer.
+    /// Checks batch writes first, then falls back to tree via mmap.
+    pub fn getInto(self: *Batch, key: []const u8, out: []u8) ?[]const u8 {
+        assert(!self.committed);
+
+        // Check delete ranges
+        for (self.delete_ranges.items) |r| {
+            if (std.mem.order(u8, key, r.start) != .lt and std.mem.order(u8, key, r.end) == .lt) {
+                var i = self.writes.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (std.mem.eql(u8, self.writes.items[i].key, key)) {
+                        if (self.writes.items[i].value) |v| {
+                            assert(out.len >= v.len);
+                            @memcpy(out[0..v.len], v);
+                            return out[0..v.len];
+                        }
+                        return null;
+                    }
+                }
+                return null;
+            }
+        }
+
+        if (self.writes.items.len == 0) return self.db.getInto(key, out);
+
+        // Reverse scan unsorted tail
+        var i = self.writes.items.len;
+        while (i > self.sorted_at) {
+            i -= 1;
+            if (std.mem.eql(u8, self.writes.items[i].key, key)) {
+                if (self.writes.items[i].value) |v| {
+                    assert(out.len >= v.len);
+                    @memcpy(out[0..v.len], v);
+                    return out[0..v.len];
+                }
+                return null;
+            }
+        }
+
+        // Binary search sorted cache
+        if (self.sorted) |s| {
+            const idx = binarySearchMutations(s, key);
+            if (idx < s.len and std.mem.eql(u8, s[idx].key, key)) {
+                if (s[idx].value) |v| {
+                    assert(out.len >= v.len);
+                    @memcpy(out[0..v.len], v);
+                    return out[0..v.len];
+                }
+                return null;
+            }
+        }
+
+        return self.db.getInto(key, out);
+    }
+
     pub fn directGet(self: *Batch, key: []const u8) ?[]u8 {
         assert(!self.committed);
         return self.db.getInternal(key);
@@ -1910,23 +1967,24 @@ pub const Batch = struct {
         if (self.db.closed) return;
         assert(self.writes.items.len <= max_batch_size);
 
-        self.ensureSorted();
+        // TigerStyle: single-mutation fast path — skip sort/dedup/alloc overhead
+        const single_mutation = self.writes.items.len == 1 and self.delete_ranges.items.len == 0;
+        if (!single_mutation) {
+            self.ensureSorted();
+        }
 
         self.db.rwlock.lock();
         defer self.db.rwlock.unlock();
 
-        var write_arena = std.heap.ArenaAllocator.init(self.db.allocator);
-        defer write_arena.deinit();
-        const walloc = write_arena.allocator();
+        if (single_mutation) {
+            // TigerStyle: single-mutation fast path uses pre-allocated fixed buffer.
+            // No arena create/destroy, no sort, no dedup — just one insert/remove.
+            var fba = std.heap.FixedBufferAllocator.init(self.db.write_buf);
+            const walloc = fba.allocator();
 
-        // Apply delete ranges
-        for (self.delete_ranges.items) |r| {
-            self.db.tree.deleteRange(r.start, r.end, walloc);
-        }
+            const m = &self.writes.items[0];
 
-        // Process large values into vlog
-        const mutations = self.sorted orelse self.writes.items;
-        for (mutations) |*m| {
+            // Process large value into vlog
             if (m.value) |v| {
                 if (v.len > self.db.opts.inline_threshold) {
                     const result = self.db.vlog.append(v);
@@ -1936,17 +1994,47 @@ pub const Batch = struct {
                     m.value = null;
                 }
             }
-        }
 
-        if (mutations.len == 1) {
-            const m = &mutations[0];
             if (m.value == null and !m.is_vlog) {
                 _ = self.db.tree.remove(m.key, walloc);
             } else {
                 self.db.tree.insert(m.key, m.value orelse &.{}, m.is_vlog, m.vlog_off, m.vlog_len, walloc);
             }
-        } else if (mutations.len > 0) {
-            self.db.tree.bulkInsert(mutations, walloc);
+        } else {
+            // Multi-mutation path: use heap-backed arena
+            var write_arena = std.heap.ArenaAllocator.init(self.db.allocator);
+            defer write_arena.deinit();
+            const walloc = write_arena.allocator();
+
+            // Apply delete ranges
+            for (self.delete_ranges.items) |r| {
+                self.db.tree.deleteRange(r.start, r.end, walloc);
+            }
+
+            // Process large values into vlog
+            const mutations = self.sorted orelse self.writes.items;
+            for (mutations) |*m| {
+                if (m.value) |v| {
+                    if (v.len > self.db.opts.inline_threshold) {
+                        const result = self.db.vlog.append(v);
+                        m.is_vlog = true;
+                        m.vlog_off = result.offset;
+                        m.vlog_len = result.length;
+                        m.value = null;
+                    }
+                }
+            }
+
+            if (mutations.len == 1) {
+                const m = &mutations[0];
+                if (m.value == null and !m.is_vlog) {
+                    _ = self.db.tree.remove(m.key, walloc);
+                } else {
+                    self.db.tree.insert(m.key, m.value orelse &.{}, m.is_vlog, m.vlog_off, m.vlog_len, walloc);
+                }
+            } else if (mutations.len > 0) {
+                self.db.tree.bulkInsert(mutations, walloc);
+            }
         }
 
         // Write meta
@@ -2240,6 +2328,9 @@ pub const Iterator = struct {
 // DB (public API)
 // ============================================================================
 
+const batch_pool_size: usize = 8;
+const write_arena_size: usize = 256 * 1024; // 256KB pre-allocated write buffer
+
 pub const DB = struct {
     allocator: Allocator,
     file: DbFile,
@@ -2248,6 +2339,13 @@ pub const DB = struct {
     opts: Options,
     rwlock: std.Thread.RwLock = .{},
     closed: bool = false,
+
+    // TigerStyle: pre-allocated batch pool — no malloc/free per batch
+    batch_pool: [batch_pool_size]*Batch = undefined,
+    pool_count: usize = 0,
+
+    // TigerStyle: pre-allocated write arena backing buffer — reused every commit
+    write_buf: []u8 = &.{},
 
     pub fn open(allocator: Allocator, path: []const u8, opts: Options) !*DB {
         const o = opts;
@@ -2263,6 +2361,8 @@ pub const DB = struct {
         var vlog = try ValueLog.open(allocator, vlog_path);
         errdefer vlog.close();
 
+        const write_buf = try allocator.alloc(u8, write_arena_size);
+
         const db = try allocator.create(DB);
         db.* = .{
             .allocator = allocator,
@@ -2270,6 +2370,7 @@ pub const DB = struct {
             .tree = undefined,
             .vlog = vlog,
             .opts = o,
+            .write_buf = write_buf,
         };
         db.tree = BTree.init(&db.file, o.page_size, allocator);
         return db;
@@ -2305,6 +2406,18 @@ pub const DB = struct {
     }
 
     pub fn newBatch(self: *DB) *Batch {
+        // TigerStyle: reuse from pool if available, no malloc on hot path
+        if (self.pool_count > 0) {
+            self.pool_count -= 1;
+            const batch = self.batch_pool[self.pool_count];
+            batch.* = .{
+                .db = self,
+                .writes = ManagedArrayList(Mutation).init(self.allocator),
+                .delete_ranges = ManagedArrayList(Batch.KeyRange).init(self.allocator),
+                .arena = std.heap.ArenaAllocator.init(self.allocator),
+            };
+            return batch;
+        }
         const batch = self.allocator.create(Batch) catch @panic("talon: batch alloc");
         batch.* = .{
             .db = self,
@@ -2317,7 +2430,13 @@ pub const DB = struct {
 
     pub fn closeBatch(self: *DB, batch: *Batch) void {
         batch.deinit();
-        self.allocator.destroy(batch);
+        // TigerStyle: return to pool instead of freeing
+        if (self.pool_count < batch_pool_size) {
+            self.batch_pool[self.pool_count] = batch;
+            self.pool_count += 1;
+        } else {
+            self.allocator.destroy(batch);
+        }
     }
 
     pub fn checkpoint(self: *DB, dir: []const u8) !void {
@@ -2355,9 +2474,15 @@ pub const DB = struct {
     pub fn close(self: *DB) void {
         self.closed = true;
         self.rwlock.lock();
+        // Drain batch pool
+        while (self.pool_count > 0) {
+            self.pool_count -= 1;
+            self.allocator.destroy(self.batch_pool[self.pool_count]);
+        }
         self.tree.deinit();
         self.file.close();
         self.vlog.close();
+        if (self.write_buf.len > 0) self.allocator.free(self.write_buf);
         const alloc = self.allocator;
         self.rwlock.unlock();
         alloc.destroy(self);

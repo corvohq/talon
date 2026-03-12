@@ -222,16 +222,16 @@ fn benchApplyPipeline() !void {
                 b.set(key, val);
             }
 
-            // 2 gets
+            // 2 gets (zero-alloc via fixed buffer)
             {
+                var get_buf: [4096]u8 = undefined;
                 const key = std.fmt.bufPrint(&key_buf, "j|{d:0>10}", .{10_000 + base}) catch unreachable;
-                const v = b.get(key);
-                if (v) |val| allocator.free(val);
+                _ = b.getInto(key, &get_buf);
             }
             {
+                var get_buf: [4096]u8 = undefined;
                 const key = std.fmt.bufPrint(&key_buf, "j|{d:0>10}", .{10_000 + base + 1}) catch unreachable;
-                const v = b.get(key);
-                if (v) |val| allocator.free(val);
+                _ = b.getInto(key, &get_buf);
             }
 
             // 1 scan
