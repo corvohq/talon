@@ -240,7 +240,7 @@ fn encodePageInto(dst: []u8, page_size: usize, flags: u16, count: u16, next: u64
 
     std.mem.writeInt(u16, dst[0..2], flags, .little);
     std.mem.writeInt(u16, dst[2..4], count, .little);
-    std.mem.writeInt(u32, dst[4..8], 0, .little);
+    std.mem.writeInt(u32, dst[4..8], @intCast(cell_data.len), .little); // cell_data_used for O(1) append
     std.mem.writeInt(u64, dst[8..16], next, .little);
 
     if (cell_data.len > 0) @memcpy(dst[page_header_size..][0..cell_data.len], cell_data);
@@ -846,7 +846,12 @@ const BTree = struct {
         }
         assert(depth > 0 and depth <= max_tree_depth);
 
-        // Decode only the leaf page
+        // TigerStyle: try in-place raw insert first (no decode/encode, no allocation)
+        if (self.tryInsertRaw(raw_path[depth - 1].id, key, value, is_vlog, vlog_off, vlog_len)) {
+            return;
+        }
+
+        // Fall back to full decode/encode path (updates, splits)
         var leaf = self.readPageDecoded(arena, raw_path[depth - 1].id);
         self.insertIntoLeaf(arena, &leaf, key, value, is_vlog, vlog_off, vlog_len);
 
@@ -868,6 +873,108 @@ const BTree = struct {
         }
         path[depth - 1] = .{ .page = leaf, .id = raw_path[depth - 1].id, .index = 0, .decoded = true };
         self.splitUpward(arena, path[0..depth]);
+    }
+
+    /// In-place raw insert: operates directly on page bytes, no decode/encode.
+    /// Returns true if handled (new key, fits in page). Returns false for
+    /// updates (key exists) or splits (page full) — caller falls back.
+    fn tryInsertRaw(self: *BTree, pgid: u64, key: []const u8, value: []const u8, is_vlog: bool, vlog_off: u64, vlog_len: u32) bool {
+        const ps = self.page_size;
+        const raw = self.file.readPageRaw(pgid) orelse return false;
+
+        // Ensure encode buffer exists
+        if (self.encode_buf == null) {
+            self.encode_buf = self.allocator.alloc(u8, ps) catch return false;
+        }
+        const buf = self.encode_buf.?;
+        @memcpy(buf[0..ps], raw);
+
+        const count: usize = std.mem.readInt(u16, buf[2..4], .little);
+
+        // Read cell_data_used from header (stored in reserved field)
+        var cell_used: usize = std.mem.readInt(u32, buf[4..8], .little);
+        if (cell_used == 0 and count > 0) {
+            // Compute from slot scan (first write after format change)
+            cell_used = computeCellDataUsed(buf, count, ps);
+        }
+
+        // Binary search slot directory for insertion point
+        const old_slot_start = ps - count * 2;
+        var lo: usize = 0;
+        var hi: usize = count;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            const o: usize = std.mem.readInt(u16, buf[old_slot_start + mid * 2 ..][0..2], .little);
+            const kl: usize = std.mem.readInt(u16, buf[page_header_size + o ..][0..2], .little);
+            const k = buf[page_header_size + o + 4 ..][0..kl];
+            if (std.mem.order(u8, k, key) == .lt) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        // If key already exists, fall back to full decode path (handles update)
+        if (lo < count) {
+            const o: usize = std.mem.readInt(u16, buf[old_slot_start + lo * 2 ..][0..2], .little);
+            const kl: usize = std.mem.readInt(u16, buf[page_header_size + o ..][0..2], .little);
+            if (kl == key.len and std.mem.eql(u8, buf[page_header_size + o + 4 ..][0..kl], key)) {
+                return false;
+            }
+        }
+
+        // Compute new cell size
+        const val_data = if (is_vlog) &[_]u8{} else value;
+        const new_cell_size = leafCellSize(key.len, val_data.len, is_vlog);
+        const new_count = count + 1;
+        const capacity = ps - page_header_size;
+
+        // Check if it fits: cell_data + new_cell + new_slot_directory
+        if (cell_used + new_cell_size + new_count * 2 > capacity) {
+            return false; // needs split
+        }
+
+        // Encode new cell at end of cell data
+        const cell_offset = page_header_size + cell_used;
+        _ = encodeLeafCell(buf[cell_offset..], .{
+            .key = key,
+            .value = val_data,
+            .is_vlog = is_vlog,
+            .vlog_off = vlog_off,
+            .vlog_len = vlog_len,
+        });
+
+        // Build new slot directory with inserted entry
+        const new_slot_start = ps - new_count * 2;
+        var slot_tmp: [1024]u16 = undefined;
+        assert(new_count <= 1024);
+
+        for (0..lo) |i| {
+            slot_tmp[i] = std.mem.readInt(u16, buf[old_slot_start + i * 2 ..][0..2], .little);
+        }
+        slot_tmp[lo] = @intCast(cell_used); // new cell's offset relative to page_header
+        for (lo..count) |i| {
+            slot_tmp[i + 1] = std.mem.readInt(u16, buf[old_slot_start + i * 2 ..][0..2], .little);
+        }
+
+        // Write new slot directory
+        for (0..new_count) |i| {
+            std.mem.writeInt(u16, buf[new_slot_start + i * 2 ..][0..2], slot_tmp[i], .little);
+        }
+
+        // Zero the gap
+        const new_cell_end = cell_offset + new_cell_size;
+        if (new_slot_start > new_cell_end) {
+            @memset(buf[new_cell_end..new_slot_start], 0);
+        }
+
+        // Update header
+        std.mem.writeInt(u16, buf[2..4], @intCast(new_count), .little);
+        std.mem.writeInt(u32, buf[4..8], @intCast(cell_used + new_cell_size), .little);
+
+        // Write page
+        self.file.writePage(pgid, buf);
+        return true;
     }
 
     fn insertSlow(self: *BTree, key: []const u8, value: []const u8, is_vlog: bool, vlog_off: u64, vlog_len: u32, arena: Allocator, partial_path: []const RawPathEntry, partial_depth: usize, start_pgid: u64) void {
@@ -1306,7 +1413,8 @@ const BTree = struct {
             self.encode_buf = self.allocator.alloc(u8, self.page_size) catch @panic("talon: alloc encode buf");
         }
         const buf = self.encode_buf.?;
-        @memset(buf, 0);
+        // No full-page memset needed: encodePageInto writes header, cell_data,
+        // slots, and zeros only the gap between cell_data and slots.
         encodePageInto(buf, self.page_size, p.flags, p.count, p.next, p.cell_data, p.slots);
         self.file.writePage(p.id, buf);
     }
@@ -1402,6 +1510,24 @@ fn rawInternalCellKey(cell_data: []const u8, count: usize, idx: usize, page_size
     return cell_data[o + 10 ..][0..kl];
 }
 
+/// Compute cell data used by scanning slot directory. For pages written before
+/// the cell_data_used header field was added (backwards compatibility).
+fn computeCellDataUsed(buf: []const u8, count: usize, page_size: usize) usize {
+    if (count == 0) return 0;
+    const slot_start = page_size - count * 2;
+    var max_end: usize = 0;
+    for (0..count) |i| {
+        const o: usize = std.mem.readInt(u16, buf[slot_start + i * 2 ..][0..2], .little);
+        const abs = page_header_size + o;
+        const kl: usize = std.mem.readInt(u16, buf[abs ..][0..2], .little);
+        const vl_raw: usize = std.mem.readInt(u16, buf[abs + 2 ..][0..2], .little);
+        const cell_size = 4 + kl + if (vl_raw == val_len_vlog) vlog_ptr_size else vl_raw;
+        const end = o + cell_size;
+        if (end > max_end) max_end = end;
+    }
+    return max_end;
+}
+
 fn searchLeafRaw(cell_data: []const u8, count: usize, key: []const u8, vl: *const ValueLog, alloc: Allocator, page_size: usize) ?[]u8 {
     _ = page_size;
     if (count == 0) return null;
@@ -1487,11 +1613,12 @@ fn searchLeafRawInto(cell_data: []const u8, count: usize, key: []const u8, vl: *
 fn parseLeafCells(arena: Allocator, p: *const Page) ManagedArrayList(LeafCell) {
     var cells = ManagedArrayList(LeafCell).initCapacity(arena, @as(usize, p.count) + 1) catch
         @panic("talon: alloc failed");
-    var off: usize = 0;
-    for (0..@as(usize, p.count)) |_| {
+    // Use slot directory for ordering — cells may not be physically sequential
+    // after in-place raw inserts (tryInsertRaw appends at end of cell data).
+    for (0..@as(usize, p.count)) |i| {
+        const off: usize = p.slots[i];
         const result = decodeLeafCell(p.cell_data[off..]);
         cells.append(result.cell) catch @panic("talon: alloc failed");
-        off += result.bytes;
     }
     return cells;
 }
@@ -1645,8 +1772,13 @@ pub const TreeIterator = struct {
     }
 
     pub fn next(self: *TreeIterator) bool {
-        self.skipCell();
         self.idx += 1;
+        if (self.idx < self.count) {
+            // Look up offset from slot directory (cells may not be physically sorted)
+            const cd = self.cell_data.?;
+            const slot_base = cd.len - self.count * 2;
+            self.cell_off = std.mem.readInt(u16, cd[slot_base + self.idx * 2 ..][0..2], .little);
+        }
         return self.advance();
     }
 
@@ -1675,11 +1807,18 @@ pub const TreeIterator = struct {
         self.count = count;
         self.next_pg_id = std.mem.readInt(u64, raw[8..16], .little);
         self.cell_data = raw[page_header_size..];
-        self.cell_off = 0;
         self.idx = 0;
         self.page_in_bounds = false;
 
         const cd = self.cell_data.?;
+
+        // Look up first cell offset from slot directory (cells may not be physically sorted)
+        if (count > 0) {
+            const slot_base = cd.len - count * 2;
+            self.cell_off = std.mem.readInt(u16, cd[slot_base..][0..2], .little);
+        } else {
+            self.cell_off = 0;
+        }
         if (self.upper) |upper| {
             if (count > 0) {
                 const slot_base = cd.len - count * 2;
@@ -1696,11 +1835,6 @@ pub const TreeIterator = struct {
     }
 
     fn seekTo(self: *TreeIterator, target: ?[]const u8) void {
-        const k = target orelse {
-            self.idx = 0;
-            self.cell_off = 0;
-            return;
-        };
         if (self.count == 0) {
             self.idx = 0;
             self.cell_off = 0;
@@ -1708,6 +1842,12 @@ pub const TreeIterator = struct {
         }
         const cd = self.cell_data.?;
         const slot_base = cd.len - self.count * 2;
+
+        const k = target orelse {
+            self.idx = 0;
+            self.cell_off = std.mem.readInt(u16, cd[slot_base..][0..2], .little);
+            return;
+        };
 
         var lo: usize = 0;
         var hi: usize = self.count;
@@ -1725,18 +1865,6 @@ pub const TreeIterator = struct {
         self.idx = lo;
         if (lo < self.count) {
             self.cell_off = std.mem.readInt(u16, cd[slot_base + lo * 2 ..][0..2], .little);
-        }
-    }
-
-    fn skipCell(self: *TreeIterator) void {
-        const cd = self.cell_data.?;
-        const kl: usize = std.mem.readInt(u16, cd[self.cell_off..][0..2], .little);
-        const vl_raw = std.mem.readInt(u16, cd[self.cell_off + 2 ..][0..2], .little);
-        self.cell_off += 4 + kl;
-        if (vl_raw == val_len_vlog) {
-            self.cell_off += vlog_ptr_size;
-        } else {
-            self.cell_off += @as(usize, vl_raw);
         }
     }
 
