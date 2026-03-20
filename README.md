@@ -1,4 +1,4 @@
-# talon-zig
+# talon
 
 A purpose-built B+ tree storage engine written in Zig. Designed as the embedded storage layer for [Corvo](https://corvohq.com), a highly scalable job system.
 
@@ -62,7 +62,10 @@ Add to your `build.zig.zon`:
 
 ```zig
 .dependencies = .{
-    .talon = .{ .path = "../talon-zig" },
+    .talon = .{
+        .url = "https://github.com/corvohq/talon/archive/refs/tags/v0.1.0.tar.gz",
+        .hash = "...", // zig build will tell you the expected hash
+    },
 },
 ```
 
@@ -112,16 +115,6 @@ Run with `zig build bench`. All benchmarks use ReleaseFast and `c_allocator`.
 | ApplyPipeline (64 mixed ops/commit) | 100 | 16,243,964 | **61** |
 
 The ~4,000x difference between sync modes reflects the cost of fdatasync (~4-10ms per call depending on hardware). This is consistent with other storage engines — SQLite, LMDB, BoltDB all show similar per-commit sync overhead. Batching amortizes the cost: 100 keys per batch brings the gap down to ~600x.
-
-### vs talon-go
-
-| Benchmark | talon-zig | talon-go | Speedup |
-|---|---|---|---|
-| Insert | 552K ops/s | 67K ops/s | **8.2x** |
-| BatchInsert100 | 4.1M keys/s | 1.3M keys/s | **3.2x** |
-| Get | 5.5M ops/s | 3.6M ops/s | **1.5x** |
-| Scan | 1.3M ops/s | 220K ops/s | **5.9x** |
-| ApplyPipeline | 5.3K batch/s | 2.7K batch/s | **2.0x** |
 
 ## Architecture
 
