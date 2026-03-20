@@ -1942,6 +1942,7 @@ pub const Batch = struct {
 
     sorted: ?[]Mutation = null,
     sorted_at: usize = 0,
+    sort_every: u32 = 0, // 0 = no auto-sort
 
     const KeyRange = struct {
         start: []const u8,
@@ -1962,6 +1963,7 @@ pub const Batch = struct {
         const seq = self.next_seq;
         self.next_seq += 1;
         self.writes.append(.{ .key = key, .value = value, .seq = seq }) catch @panic("talon: batch alloc");
+        self.maybeAutoSort();
     }
 
     pub fn delete(self: *Batch, key_in: []const u8) void {
@@ -1971,6 +1973,7 @@ pub const Batch = struct {
         const seq = self.next_seq;
         self.next_seq += 1;
         self.writes.append(.{ .key = key, .value = null, .seq = seq }) catch @panic("talon: batch alloc");
+        self.maybeAutoSort();
     }
 
     pub fn deleteRange(self: *Batch, start: []const u8, end: []const u8) void {
@@ -2238,7 +2241,13 @@ pub const Batch = struct {
         };
     }
 
-    pub fn ensureSorted(self: *Batch) void {
+    fn maybeAutoSort(self: *Batch) void {
+        if (self.sort_every > 0 and self.writes.items.len - self.sorted_at >= self.sort_every) {
+            self.ensureSorted();
+        }
+    }
+
+    fn ensureSorted(self: *Batch) void {
         if (self.sorted_at == self.writes.items.len) return;
 
         const alloc = self.arena.allocator();
@@ -2597,7 +2606,15 @@ pub const DB = struct {
         return self.tree.get(key_in, &self.vlog, self.allocator);
     }
 
+    pub const BatchOptions = struct {
+        sort_every: u32 = 0, // 0 = no auto-sort; e.g. 64 = sort every 64 writes
+    };
+
     pub fn newBatch(self: *DB) *Batch {
+        return self.newBatchWithOptions(.{});
+    }
+
+    pub fn newBatchWithOptions(self: *DB, opts: BatchOptions) *Batch {
         // TigerStyle: reuse from pool if available, no malloc on hot path
         if (self.pool_count > 0) {
             self.pool_count -= 1;
@@ -2607,6 +2624,7 @@ pub const DB = struct {
                 .writes = ManagedArrayList(Mutation).init(self.allocator),
                 .delete_ranges = ManagedArrayList(Batch.KeyRange).init(self.allocator),
                 .arena = std.heap.ArenaAllocator.init(self.allocator),
+                .sort_every = opts.sort_every,
             };
             return batch;
         }
@@ -2616,6 +2634,7 @@ pub const DB = struct {
             .writes = ManagedArrayList(Mutation).init(self.allocator),
             .delete_ranges = ManagedArrayList(Batch.KeyRange).init(self.allocator),
             .arena = std.heap.ArenaAllocator.init(self.allocator),
+            .sort_every = opts.sort_every,
         };
         return batch;
     }
