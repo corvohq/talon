@@ -322,11 +322,15 @@ func (b *Batch) Commit() {
 		panic(fmt.Sprintf("talon: batch: too many mutations: %d > %d", len(b.writes), maxBatchSize))
 	}
 
-	// Use cached sorted+deduped writes (may already be built by prior Get/NewIter).
-	b.ensureSorted()
-	b.writes = b.sorted
-
 	db := b.db
+
+	// Single-mutation fast path: skip sort/dedup entirely.
+	singleMut := len(b.writes) == 1 && len(b.deleteRanges) == 0
+	if !singleMut {
+		b.ensureSorted()
+		b.writes = b.sorted
+	}
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 

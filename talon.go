@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 )
 
+const batchPoolSize = 8
+
 // DB is a persistent sorted key-value store backed by a B+ tree on disk.
 //
 // Concurrency: a single writer (via Batch.Commit) and multiple concurrent
@@ -26,6 +28,11 @@ type DB struct {
 	vlog   *valueLog
 	opts   Options
 	closed atomic.Bool
+
+	// Batch pool: reuse Batch structs to reduce alloc pressure.
+	poolMu    sync.Mutex
+	batchPool [batchPoolSize]*Batch
+	poolCount int
 }
 
 // Options configures a DB instance.
@@ -116,10 +123,39 @@ func (db *DB) Get(key []byte) []byte {
 //
 // A batch must not be used after Commit or Close.
 func (db *DB) NewBatch() *Batch {
+	db.poolMu.Lock()
+	if db.poolCount > 0 {
+		db.poolCount--
+		b := db.batchPool[db.poolCount]
+		db.batchPool[db.poolCount] = nil
+		db.poolMu.Unlock()
+		b.db = db
+		b.committed = false
+		b.writes = b.writes[:0]
+		b.deleteRanges = b.deleteRanges[:0]
+		b.sorted = b.sorted[:0]
+		b.sortedAt = 0
+		b.arena = b.arena[:0]
+		return b
+	}
+	db.poolMu.Unlock()
+
 	return &Batch{
 		db:     db,
 		writes: make([]mutation, 0, 64),
 	}
+}
+
+// CloseBatch returns the batch to the pool for reuse. Call this after
+// Commit instead of letting the batch be garbage collected.
+func (db *DB) CloseBatch(b *Batch) {
+	b.committed = true
+	db.poolMu.Lock()
+	if db.poolCount < batchPoolSize {
+		db.batchPool[db.poolCount] = b
+		db.poolCount++
+	}
+	db.poolMu.Unlock()
 }
 
 // Checkpoint writes all state to disk and copies the tree file and value log

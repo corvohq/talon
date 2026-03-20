@@ -202,7 +202,7 @@ func encodePageInto(dst []byte, p *page, pageSize int) {
 
 	binary.LittleEndian.PutUint16(dst[0:2], p.flags)
 	binary.LittleEndian.PutUint16(dst[2:4], p.count)
-	binary.LittleEndian.PutUint32(dst[4:8], 0) // reserved
+	binary.LittleEndian.PutUint32(dst[4:8], uint32(len(p.cellData))) // cellDataUsed
 	binary.LittleEndian.PutUint64(dst[8:16], uint64(p.next))
 
 	n := copy(dst[pageHeaderSize:], p.cellData)

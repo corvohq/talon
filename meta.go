@@ -35,9 +35,16 @@ type meta struct {
 	vlogSize  uint64
 }
 
-// encodeMeta writes the meta page into a buffer of pageSize bytes.
+// encodeMeta writes the meta page into a newly allocated buffer.
 func encodeMeta(m *meta, pageSize int) []byte {
 	buf := make([]byte, pageSize)
+	encodeMetaInto(buf, m)
+	return buf
+}
+
+// encodeMetaInto encodes the meta page into an existing buffer. Zero allocations.
+func encodeMetaInto(buf []byte, m *meta) {
+	clear(buf)
 	copy(buf[0:4], metaMagic)
 	binary.LittleEndian.PutUint32(buf[4:8], metaVersion)
 	binary.LittleEndian.PutUint32(buf[8:12], m.pageSize)
@@ -50,7 +57,6 @@ func encodeMeta(m *meta, pageSize int) []byte {
 
 	checksum := crc64.Checksum(buf[0:56], crcTable)
 	binary.LittleEndian.PutUint64(buf[56:64], checksum)
-	return buf
 }
 
 // decodeMeta reads a meta page. Returns nil if magic or checksum is invalid.

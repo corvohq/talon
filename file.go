@@ -19,6 +19,7 @@ type dbFile struct {
 	fileSize  int64
 	meta      *meta  // current committed meta
 	data      []byte // mmap'd read-only view of the file (nil if unavailable)
+	metaBuf   []byte // reusable buffer for meta page writes
 }
 
 func openDBFile(fs FS, path string, pageSize int, growBytes int64) (*dbFile, error) {
@@ -213,9 +214,12 @@ func (df *dbFile) writeMetaPage(slot int, m *meta) {
 	if slot != 0 && slot != 1 {
 		panic(fmt.Sprintf("talon: meta page slot must be 0 or 1, got %d", slot))
 	}
-	encoded := encodeMeta(m, df.pageSize)
+	if len(df.metaBuf) < df.pageSize {
+		df.metaBuf = make([]byte, df.pageSize)
+	}
+	encodeMetaInto(df.metaBuf, m)
 	offset := int64(slot) * int64(df.pageSize)
-	_, err := df.f.WriteAt(encoded, offset)
+	_, err := df.f.WriteAt(df.metaBuf, offset)
 	if err != nil {
 		panic(fmt.Sprintf("talon: meta write failed: slot=%d err=%v", slot, err))
 	}

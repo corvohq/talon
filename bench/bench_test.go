@@ -60,10 +60,11 @@ func (a *talonAdapter) Scan(lower, upper []byte, fn func(k, v []byte)) {
 }
 func (a *talonAdapter) Flush() {
 	a.batch.Commit()
+	a.db.CloseBatch(a.batch)
 	a.batch = a.db.NewBatch()
 }
 func (a *talonAdapter) Close() {
-	a.batch.Close()
+	a.db.CloseBatch(a.batch)
 	a.db.Close()
 }
 
@@ -295,11 +296,12 @@ func BenchmarkInsert(b *testing.B) {
 			kv := e.new(dir)
 			defer kv.Close()
 
+			var keyBuf, valBuf [32]byte
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				kv.Set(
-					fmt.Appendf(nil, "key-%010d", i),
-					fmt.Appendf(nil, "value-%010d", i),
+					fmt.Appendf(keyBuf[:0], "key-%010d", i),
+					fmt.Appendf(valBuf[:0], "value-%010d", i),
 				)
 				kv.Flush()
 			}
@@ -315,13 +317,14 @@ func BenchmarkBatchInsert100(b *testing.B) {
 			kv := e.new(dir)
 			defer kv.Close()
 
+			var keyBuf, valBuf [32]byte
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				for j := 0; j < 100; j++ {
 					n := i*100 + j
 					kv.Set(
-						fmt.Appendf(nil, "key-%010d", n),
-						fmt.Appendf(nil, "value-%010d", n),
+						fmt.Appendf(keyBuf[:0], "key-%010d", n),
+						fmt.Appendf(valBuf[:0], "value-%010d", n),
 					)
 				}
 				kv.Flush()
@@ -338,17 +341,18 @@ func BenchmarkGet(b *testing.B) {
 			kv := e.new(dir)
 			defer kv.Close()
 
+			var keyBuf, valBuf [32]byte
 			for i := 0; i < 100000; i++ {
 				kv.Set(
-					fmt.Appendf(nil, "key-%010d", i),
-					fmt.Appendf(nil, "value-%010d", i),
+					fmt.Appendf(keyBuf[:0], "key-%010d", i),
+					fmt.Appendf(valBuf[:0], "value-%010d", i),
 				)
 			}
 			kv.Flush()
 
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				kv.Get(fmt.Appendf(nil, "key-%010d", i%100000))
+				kv.Get(fmt.Appendf(keyBuf[:0], "key-%010d", i%100000))
 			}
 		})
 	}
@@ -362,19 +366,21 @@ func BenchmarkScan(b *testing.B) {
 			kv := e.new(dir)
 			defer kv.Close()
 
+			var keyBuf, valBuf [32]byte
 			for i := 0; i < 100000; i++ {
 				kv.Set(
-					fmt.Appendf(nil, "key-%010d", i),
-					fmt.Appendf(nil, "value-%010d", i),
+					fmt.Appendf(keyBuf[:0], "key-%010d", i),
+					fmt.Appendf(valBuf[:0], "value-%010d", i),
 				)
 			}
 			kv.Flush()
 
+			var lowerBuf, upperBuf [32]byte
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				start := (i * 100) % 99900
-				lower := fmt.Appendf(nil, "key-%010d", start)
-				upper := fmt.Appendf(nil, "key-%010d", start+100)
+				lower := fmt.Appendf(lowerBuf[:0], "key-%010d", start)
+				upper := fmt.Appendf(upperBuf[:0], "key-%010d", start+100)
 				kv.Scan(lower, upper, func(k, v []byte) {})
 			}
 		})
@@ -390,15 +396,17 @@ func BenchmarkApplyPipeline(b *testing.B) {
 			kv := e.new(dir)
 			defer kv.Close()
 
+			var keyBuf, valBuf [32]byte
 			// Pre-populate with 10K keys.
 			for i := 0; i < 10000; i++ {
 				kv.Set(
-					fmt.Appendf(nil, "j|%010d", i),
-					fmt.Appendf(nil, "val-%010d", i),
+					fmt.Appendf(keyBuf[:0], "j|%010d", i),
+					fmt.Appendf(valBuf[:0], "val-%010d", i),
 				)
 			}
 			kv.Flush()
 
+			var lowerBuf, upperBuf [32]byte
 			const opsPerBatch = 64
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -407,16 +415,16 @@ func BenchmarkApplyPipeline(b *testing.B) {
 
 					for k := 0; k < 5; k++ {
 						kv.Set(
-							fmt.Appendf(nil, "j|%010d", 10000+base+k),
-							fmt.Appendf(nil, "payload-%010d", base+k),
+							fmt.Appendf(keyBuf[:0], "j|%010d", 10000+base+k),
+							fmt.Appendf(valBuf[:0], "payload-%010d", base+k),
 						)
 					}
 
-					_ = kv.Get(fmt.Appendf(nil, "j|%010d", 10000+base))
-					_ = kv.Get(fmt.Appendf(nil, "j|%010d", 10000+base+1))
+					_ = kv.Get(fmt.Appendf(keyBuf[:0], "j|%010d", 10000+base))
+					_ = kv.Get(fmt.Appendf(keyBuf[:0], "j|%010d", 10000+base+1))
 
-					lower := fmt.Appendf(nil, "j|%010d", base%10000)
-					upper := fmt.Appendf(nil, "j|%010d", base%10000+10)
+					lower := fmt.Appendf(lowerBuf[:0], "j|%010d", base%10000)
+					upper := fmt.Appendf(upperBuf[:0], "j|%010d", base%10000+10)
 					kv.Scan(lower, upper, func(k, v []byte) {})
 				}
 				kv.Flush()

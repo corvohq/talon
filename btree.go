@@ -21,8 +21,11 @@ type btree struct {
 	root     pageID
 
 	// Reusable buffers for the write path (protected by db.mu.Lock).
-	encodeBuf   []byte     // reused by writePage to avoid encodePage allocs
-	leafCellBuf []leafCell // reused by parseLeafCellsMut (write path only)
+	encodeBuf    []byte     // reused by writePage / tryInsertRaw
+	leafCellBuf  []leafCell // reused by parseLeafCellsMut
+	decodeBuf    []byte     // reused by readPageMut (write-path page reads)
+	slotBuf      []uint16   // reused by decodePageMut / encodeLeafCellsMut
+	cellEncodeBuf []byte    // reused by encodeLeafCellsMut
 }
 
 func newBtree(f *dbFile, pageSize int) *btree {
@@ -250,8 +253,16 @@ func (t *btree) insert(key, value []byte, isVlog bool, vlogOff uint64, vlogLen u
 		panic(fmt.Sprintf("talon: btree: invalid depth %d", depth))
 	}
 
-	// Only decode the leaf (the only page that needs mutation).
-	leaf := t.readPage(rawPath[depth-1].id)
+	// Try in-place raw insert (new keys only, no split needed).
+	// Avoids decode/encode cycle entirely — operates directly on page bytes.
+	if t.tryInsertRaw(rawPath[depth-1].id, key, value, isVlog, vlogOff, vlogLen) {
+		return
+	}
+
+	// Decode the leaf using reusable buffers (common case: no split).
+	// After insertIntoLeaf, leaf.cellData aliases cellEncodeBuf (not decodeBuf),
+	// so decodeBuf is free for any subsequent page reads if a split is needed.
+	leaf := t.readPageMut(rawPath[depth-1].id)
 	t.insertIntoLeaf(leaf, key, value, isVlog, vlogOff, vlogLen)
 
 	// Check if leaf needs splitting.
@@ -261,7 +272,7 @@ func (t *btree) insert(key, value []byte, isVlog bool, vlogOff uint64, vlogLen u
 		return
 	}
 
-	// Split needed (rare) — decode parent pages on demand.
+	// Split needed (rare) — decode parent pages on demand (allocating).
 	var path [maxTreeDepth]pathEntry
 	for i := 0; i < depth-1; i++ {
 		path[i] = pathEntry{
@@ -271,6 +282,129 @@ func (t *btree) insert(key, value []byte, isVlog bool, vlogOff uint64, vlogLen u
 	}
 	path[depth-1] = pathEntry{page: leaf, index: -1}
 	t.splitUpward(path[:depth])
+}
+
+// tryInsertRaw attempts an in-place insert directly on raw page bytes,
+// without decode/encode. Returns true if handled (new key, fits in page).
+// Returns false for updates (key exists) or splits (page full) — caller
+// falls back to the full decode path.
+func (t *btree) tryInsertRaw(pgid pageID, key, value []byte, isVlog bool, vlogOff uint64, vlogLen uint32) bool {
+	raw := t.file.readPageRaw(pgid)
+	if raw == nil {
+		return false
+	}
+
+	ps := t.pageSize
+	if len(t.encodeBuf) < ps {
+		t.encodeBuf = make([]byte, ps)
+	}
+	buf := t.encodeBuf
+	copy(buf, raw)
+
+	count := int(binary.LittleEndian.Uint16(buf[2:4]))
+
+	// Read cellDataUsed from reserved field [4:8].
+	cellUsed := int(binary.LittleEndian.Uint32(buf[4:8]))
+	if cellUsed == 0 && count > 0 {
+		// Compute from slot scan (first write after format change).
+		cellUsed = computeCellDataUsed(buf, count, ps)
+	}
+
+	// Binary search slot directory for insertion point.
+	slotBase := ps - count*2
+
+	lo, hi := 0, count
+	for lo < hi {
+		mid := (lo + hi) / 2
+		o := int(binary.LittleEndian.Uint16(buf[slotBase+mid*2:]))
+		kl := int(binary.LittleEndian.Uint16(buf[pageHeaderSize+o:]))
+		k := buf[pageHeaderSize+o+4 : pageHeaderSize+o+4+kl]
+		if bytes.Compare(k, key) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	// If key exists, fall back to full decode path (handles update).
+	if lo < count {
+		o := int(binary.LittleEndian.Uint16(buf[slotBase+lo*2:]))
+		kl := int(binary.LittleEndian.Uint16(buf[pageHeaderSize+o:]))
+		if kl == len(key) && bytes.Equal(buf[pageHeaderSize+o+4:pageHeaderSize+o+4+kl], key) {
+			return false
+		}
+	}
+
+	// Compute new cell size.
+	valData := value
+	if isVlog {
+		valData = nil
+	}
+	newCellSize := leafCellSize(len(key), len(valData), isVlog)
+	newCount := count + 1
+	capacity := ps - pageHeaderSize
+
+	// Check if it fits: cellData + newCell + newSlotDirectory.
+	if cellUsed+newCellSize+newCount*2 > capacity {
+		return false // needs split
+	}
+
+	// Encode new cell at end of cell data.
+	cellOffset := pageHeaderSize + cellUsed
+	encodeLeafCell(buf[cellOffset:], key, valData, isVlog, vlogOff, vlogLen)
+
+	// Build new slot directory with inserted entry.
+	newSlotBase := ps - newCount*2
+	var slotTmp [1024]uint16
+	for i := 0; i < lo; i++ {
+		slotTmp[i] = binary.LittleEndian.Uint16(buf[slotBase+i*2:])
+	}
+	slotTmp[lo] = uint16(cellUsed) // new cell's offset relative to cellData start
+	for i := lo; i < count; i++ {
+		slotTmp[i+1] = binary.LittleEndian.Uint16(buf[slotBase+i*2:])
+	}
+
+	// Write new slot directory.
+	for i := 0; i < newCount; i++ {
+		binary.LittleEndian.PutUint16(buf[newSlotBase+i*2:], slotTmp[i])
+	}
+
+	// Zero the gap between cell data and slot directory.
+	newCellEnd := cellOffset + newCellSize
+	if newSlotBase > newCellEnd {
+		clear(buf[newCellEnd:newSlotBase])
+	}
+
+	// Update header.
+	binary.LittleEndian.PutUint16(buf[2:4], uint16(newCount))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(cellUsed+newCellSize))
+
+	// Write page.
+	t.file.writePageBuf(pgid, buf)
+	return true
+}
+
+// computeCellDataUsed computes the total used cell bytes from the slot
+// directory. Used as fallback when the reserved header field is 0 (pages
+// written before the format change).
+func computeCellDataUsed(buf []byte, count, pageSize int) int {
+	slotBase := pageSize - count*2
+	maxEnd := 0
+	for i := 0; i < count; i++ {
+		o := int(binary.LittleEndian.Uint16(buf[slotBase+i*2:]))
+		kl := int(binary.LittleEndian.Uint16(buf[pageHeaderSize+o:]))
+		vl := binary.LittleEndian.Uint16(buf[pageHeaderSize+o+2:])
+		cellEnd := o + 4 + kl
+		if vl == valLenVlog {
+			cellEnd += vlogPtrSize
+		} else {
+			cellEnd += int(vl)
+		}
+		if cellEnd > maxEnd {
+			maxEnd = cellEnd
+		}
+	}
+	return maxEnd
 }
 
 // insertSlow is the allocating fallback for insert when mmap is unavailable.
@@ -319,31 +453,44 @@ func (t *btree) insertSlow(key, value []byte, isVlog bool, vlogOff uint64, vlogL
 
 // remove deletes a key from the tree. Returns true if the key existed.
 func (t *btree) remove(key []byte) bool {
-	var path [maxTreeDepth]pathEntry
-	depth := 0
+	// Walk down using zero-alloc mmap traversal (same as insert).
 	pgid := t.root
-
 	for {
-		p := t.readPage(pgid)
-		if p.isLeaf() {
-			path[depth] = pathEntry{page: p, index: -1}
-			depth++
+		raw := t.file.readPageRaw(pgid)
+		if raw == nil {
+			return t.removeSlow(key, pgid)
+		}
+		flags := binary.LittleEndian.Uint16(raw[0:2])
+		count := int(binary.LittleEndian.Uint16(raw[2:4]))
+		if flags == pageTypeLeaf {
 			break
 		}
-		idx, child := t.searchInternalIdx(p, key)
-		path[depth] = pathEntry{page: p, index: idx}
-		depth++
-		pgid = child
+		pgid = searchInternalRaw(raw[pageHeaderSize:], count, key)
 	}
 
-	leaf := path[depth-1].page
+	leaf := t.readPageMut(pgid)
 	removed := t.removeFromLeaf(leaf, key)
 	if removed {
 		leaf.dirty = true
 		t.writePage(leaf)
-		// TODO: merge underflowing pages
 	}
 	return removed
+}
+
+// removeSlow is the allocating fallback for remove when mmap is unavailable.
+func (t *btree) removeSlow(key []byte, pgid pageID) bool {
+	for {
+		p := t.readPage(pgid)
+		if p.isLeaf() {
+			removed := t.removeFromLeaf(p, key)
+			if removed {
+				p.dirty = true
+				t.writePage(p)
+			}
+			return removed
+		}
+		pgid = t.searchInternal(p, key)
+	}
 }
 
 // deleteRange deletes all keys in [start, end).
@@ -424,7 +571,7 @@ func (t *btree) bulkInsert(mutations []mutation) {
 			for i := 0; i < depth-1; i++ {
 				path[i] = pathEntry{id: rawPath[i].id, index: rawPath[i].index}
 			}
-			leaf := t.readPage(rawPath[depth-1].id)
+			leaf := t.readPageMut(rawPath[depth-1].id)
 			path[depth-1] = pathEntry{page: leaf, id: rawPath[depth-1].id, index: -1}
 		} else {
 			// Fallback: decode all pages.
@@ -543,7 +690,7 @@ func (t *btree) bulkInsert(mutations []mutation) {
 
 		// Encode once.
 		leaf.count = uint16(len(cells))
-		t.encodeLeafCells(leaf, cells)
+		t.encodeLeafCellsMut(leaf, cells)
 
 		if t.pageUsed(leaf) <= t.pageSize-pageHeaderSize {
 			leaf.dirty = true
@@ -568,6 +715,64 @@ func (t *btree) readPage(id pageID) *page {
 		panic(fmt.Sprintf("talon: btree: failed to read page %d", id))
 	}
 	return decodePage(id, buf)
+}
+
+// readPageMut reads a page reusing the btree's decode buffer and slot buffer.
+// Only safe under db.mu.Lock (write path). The returned page aliases decodeBuf
+// and slotBuf — it is invalidated by the next readPageMut call.
+func (t *btree) readPageMut(id pageID) *page {
+	if len(t.decodeBuf) < t.pageSize {
+		t.decodeBuf = make([]byte, t.pageSize)
+	}
+
+	// Read into reusable buffer.
+	if t.file.data != nil {
+		raw := t.file.readPageRaw(id)
+		if raw != nil {
+			copy(t.decodeBuf, raw)
+		} else {
+			t.readPageInto(id, t.decodeBuf)
+		}
+	} else {
+		t.readPageInto(id, t.decodeBuf)
+	}
+
+	return t.decodePageMut(id, t.decodeBuf)
+}
+
+// readPageInto reads a page into the provided buffer via pread.
+func (t *btree) readPageInto(id pageID, buf []byte) {
+	offset := int64(id) * int64(t.pageSize)
+	n, err := t.file.f.ReadAt(buf[:t.pageSize], offset)
+	if n < t.pageSize || (err != nil && err.Error() != "EOF") {
+		panic(fmt.Sprintf("talon: btree: failed to read page %d", id))
+	}
+}
+
+// decodePageMut decodes a page reusing the btree's slotBuf.
+// Only safe under db.mu.Lock. The returned page aliases buf and slotBuf.
+func (t *btree) decodePageMut(id pageID, buf []byte) *page {
+	count := int(binary.LittleEndian.Uint16(buf[2:4]))
+	slotBytes := count * 2
+	slotStart := len(buf) - slotBytes
+
+	// Reuse slot buffer.
+	if cap(t.slotBuf) < count {
+		t.slotBuf = make([]uint16, count*2)
+	}
+	slots := t.slotBuf[:count]
+	for i := 0; i < count; i++ {
+		slots[i] = binary.LittleEndian.Uint16(buf[slotStart+i*2:])
+	}
+
+	return &page{
+		id:       id,
+		flags:    binary.LittleEndian.Uint16(buf[0:2]),
+		count:    binary.LittleEndian.Uint16(buf[2:4]),
+		next:     pageID(binary.LittleEndian.Uint64(buf[8:16])),
+		cellData: buf[pageHeaderSize:slotStart],
+		slots:    slots,
+	}
 }
 
 func (t *btree) writePage(p *page) {
@@ -648,6 +853,7 @@ func (t *btree) leafSearchIdx(cells []leafCell, key []byte) int {
 }
 
 // insertIntoLeaf inserts or updates a key in a leaf page.
+// Only safe under db.mu.Lock (write path).
 func (t *btree) insertIntoLeaf(p *page, key, value []byte, isVlog bool, vlogOff uint64, vlogLen uint32) {
 	cells := t.parseLeafCellsMut(p)
 	idx := t.leafSearchIdx(cells, key)
@@ -665,10 +871,11 @@ func (t *btree) insertIntoLeaf(p *page, key, value []byte, isVlog bool, vlogOff 
 		p.count++
 	}
 
-	t.encodeLeafCells(p, cells)
+	t.encodeLeafCellsMut(p, cells)
 }
 
 // removeFromLeaf removes a key from a leaf page. Returns true if found.
+// Only safe under db.mu.Lock (write path).
 func (t *btree) removeFromLeaf(p *page, key []byte) bool {
 	cells := t.parseLeafCellsMut(p)
 	idx := t.leafSearchIdx(cells, key)
@@ -677,7 +884,7 @@ func (t *btree) removeFromLeaf(p *page, key []byte) bool {
 	}
 	cells = append(cells[:idx], cells[idx+1:]...)
 	p.count--
-	t.encodeLeafCells(p, cells)
+	t.encodeLeafCellsMut(p, cells)
 	return true
 }
 
@@ -776,6 +983,9 @@ func (t *btree) splitLeaf(p *page) ([]byte, *page) {
 		next:  p.next, // right inherits left's next pointer
 		dirty: true,
 	}
+	// Use allocating encodeLeafCells here (not Mut) because cells' keys may
+	// alias cellEncodeBuf from a prior encodeLeafCellsMut call. Writing into
+	// the same buffer would corrupt the source data. Splits are rare.
 	t.encodeLeafCells(right, rightCells)
 	t.writePage(right)
 
@@ -911,32 +1121,31 @@ func (t *btree) insertIntoInternal(p *page, key []byte, rightChild pageID) {
 
 // --- Cell parsing helpers ---
 
-// parseLeafCells decodes all leaf cells from a page. Allocates a new slice.
+// parseLeafCells decodes all leaf cells from a page in slot-directory order
+// (sorted by key). Allocates a new slice.
 // Safe for concurrent use (iterators under mu.RLock).
 func (t *btree) parseLeafCells(p *page) []leafCell {
 	cells := make([]leafCell, 0, p.count)
-	off := 0
 	for i := 0; i < int(p.count); i++ {
-		cell, n := decodeLeafCell(p.cellData[off:])
+		off := int(p.slots[i])
+		cell, _ := decodeLeafCell(p.cellData[off:])
 		cells = append(cells, cell)
-		off += n
 	}
 	return cells
 }
 
-// parseLeafCellsMut decodes leaf cells reusing t.leafCellBuf.
-// Only safe under db.mu.Lock (write path).
+// parseLeafCellsMut decodes leaf cells in slot-directory order reusing
+// t.leafCellBuf. Only safe under db.mu.Lock (write path).
 func (t *btree) parseLeafCellsMut(p *page) []leafCell {
 	need := int(p.count) + 1 // +1 for potential insert
 	if cap(t.leafCellBuf) < need {
 		t.leafCellBuf = make([]leafCell, 0, need*2)
 	}
 	cells := t.leafCellBuf[:0]
-	off := 0
 	for i := 0; i < int(p.count); i++ {
-		cell, n := decodeLeafCell(p.cellData[off:])
+		off := int(p.slots[i])
+		cell, _ := decodeLeafCell(p.cellData[off:])
 		cells = append(cells, cell)
-		off += n
 	}
 	return cells
 }
@@ -950,6 +1159,33 @@ func (t *btree) encodeLeafCells(p *page, cells []leafCell) {
 	}
 	buf := make([]byte, maxSize)
 	slots := make([]uint16, len(cells))
+	off := 0
+	for i, c := range cells {
+		slots[i] = uint16(off)
+		n := encodeLeafCell(buf[off:], c.key, c.value, c.isVlog, c.vlogOff, c.vlogLen)
+		off += n
+	}
+	p.cellData = buf[:off]
+	p.slots = slots
+}
+
+// encodeLeafCellsMut is like encodeLeafCells but reuses btree buffers.
+// Only safe under db.mu.Lock (write path).
+func (t *btree) encodeLeafCellsMut(p *page, cells []leafCell) {
+	maxSize := 0
+	for _, c := range cells {
+		maxSize += leafCellSize(len(c.key), len(c.value), c.isVlog)
+	}
+	if cap(t.cellEncodeBuf) < maxSize {
+		t.cellEncodeBuf = make([]byte, maxSize*2)
+	}
+	buf := t.cellEncodeBuf[:maxSize]
+
+	if cap(t.slotBuf) < len(cells) {
+		t.slotBuf = make([]uint16, len(cells)*2)
+	}
+	slots := t.slotBuf[:len(cells)]
+
 	off := 0
 	for i, c := range cells {
 		slots[i] = uint16(off)
@@ -1078,8 +1314,15 @@ func (it *treeIterator) initRawLeaf(raw []byte, count int) {
 	it.count = count
 	it.nextPgID = pageID(binary.LittleEndian.Uint64(raw[8:16]))
 	it.cellData = raw[pageHeaderSize:]
-	it.cellOff = 0
 	it.idx = 0
+
+	// Set cellOff from slot directory for idx 0.
+	if count > 0 {
+		slotBase := len(it.cellData) - count*2
+		it.cellOff = int(binary.LittleEndian.Uint16(it.cellData[slotBase:]))
+	} else {
+		it.cellOff = 0
+	}
 
 	// Page-level bounds check: if the last key < upper, every key on
 	// this page is in range. Skip per-key bytes.Compare entirely.
@@ -1103,7 +1346,7 @@ func (it *treeIterator) initRawLeaf(raw []byte, count int) {
 func (it *treeIterator) seekTo(key []byte) {
 	if key == nil || it.count == 0 {
 		it.idx = 0
-		it.cellOff = 0
+		it.updateCellOff()
 		return
 	}
 
@@ -1124,28 +1367,22 @@ func (it *treeIterator) seekTo(key []byte) {
 	}
 
 	it.idx = lo
-	if lo < it.count {
-		it.cellOff = int(binary.LittleEndian.Uint16(it.cellData[slotBase+lo*2:]))
-	}
+	it.updateCellOff()
 }
 
-// skipCell advances cellOff past the current cell.
-func (it *treeIterator) skipCell() {
-	kl := int(binary.LittleEndian.Uint16(it.cellData[it.cellOff:]))
-	vLen := binary.LittleEndian.Uint16(it.cellData[it.cellOff+2:])
-	it.cellOff += 4 + kl
-	if vLen == valLenVlog {
-		it.cellOff += vlogPtrSize
-	} else {
-		it.cellOff += int(vLen)
+// updateCellOff sets cellOff from the slot directory for the current idx.
+func (it *treeIterator) updateCellOff() {
+	if it.idx < it.count {
+		slotBase := len(it.cellData) - it.count*2
+		it.cellOff = int(binary.LittleEndian.Uint16(it.cellData[slotBase+it.idx*2:]))
 	}
 }
 
 func (it *treeIterator) Next() bool {
-	if it.useMmap {
-		it.skipCell()
-	}
 	it.idx++
+	if it.useMmap {
+		it.updateCellOff()
+	}
 	return it.advance()
 }
 
