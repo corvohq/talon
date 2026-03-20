@@ -2238,7 +2238,7 @@ pub const Batch = struct {
         };
     }
 
-    fn ensureSorted(self: *Batch) void {
+    pub fn ensureSorted(self: *Batch) void {
         if (self.sorted_at == self.writes.items.len) return;
 
         const alloc = self.arena.allocator();
