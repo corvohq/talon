@@ -13,7 +13,7 @@ Built with [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/doc
 - **Value log** — large values stored separately, keeping tree pages compact
 - **Batch API** — atomic multi-key mutations with read-your-writes
 - **Range iterators** — bounded and unbounded scans in sorted key order
-- **Range deletes** — efficient bulk deletion by key range
+- **Range deletes** — bulk deletion by key range, expanded into sorted point deletes and applied in a single B+ tree pass
 - **Checkpoint/restore** — snapshot the database to a directory
 - **io_uring sync** — optional durable commits via parallel fdatasync (Linux)
 - **Batch pool** — pre-allocated batch objects, no malloc/free per transaction
@@ -105,6 +105,7 @@ Run with `zig build bench`. All benchmarks use ReleaseFast and `c_allocator`.
 | Get (point lookups) | 500,000 | 182 | **5,476,260** |
 | Scan (100-key range) | 10,000 | 773 | **1,292,107** |
 | ApplyPipeline (64 mixed ops/commit) | 500 | 187,339 | **5,337** |
+| PurgeBatch (4,096 jobs, 24k ops) | 4,096 | 3,319 | **301,212** |
 
 ### sync: true (io_uring fdatasync, single-node durable)
 

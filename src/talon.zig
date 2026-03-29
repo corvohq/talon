@@ -2143,13 +2143,15 @@ pub const Batch = struct {
             defer write_arena.deinit();
             const walloc = write_arena.allocator();
 
-            // Apply delete ranges
-            for (self.delete_ranges.items) |r| {
-                self.db.tree.deleteRange(r.start, r.end, walloc);
+            // Expand range deletes into point-delete mutations and merge with
+            // existing sorted mutations. This lets bulkInsert handle everything
+            // in one leaf-sequential pass instead of O(n * tree_depth) individual removes.
+            var mutations = self.sorted orelse self.writes.items;
+            if (self.delete_ranges.items.len > 0) {
+                mutations = self.expandRangeDeletes(walloc, mutations);
             }
 
             // Process large values into vlog
-            const mutations = self.sorted orelse self.writes.items;
             for (mutations) |*m| {
                 if (m.value) |v| {
                     if (v.len > self.db.opts.inline_threshold) {
@@ -2298,6 +2300,76 @@ pub const Batch = struct {
         }
         self.sorted = merged[0..mi];
         self.sorted_at = self.writes.items.len;
+    }
+
+    /// Expand range deletes into point-delete mutations by iterating the tree,
+    /// then merge them into the sorted mutations array. Returns a new sorted
+    /// slice suitable for bulkInsert. This turns O(n * tree_depth) individual
+    /// removes into a single leaf-sequential pass through bulkInsert.
+    ///
+    /// Optimization: sorts ranges by start key and iterates the tree sequentially
+    /// so that consecutive ranges reuse the iterator position via leaf chain
+    /// instead of re-walking from root for each range.
+    fn expandRangeDeletes(self: *Batch, walloc: Allocator, existing: []Mutation) []Mutation {
+        const ranges = self.delete_ranges.items;
+
+        // Sort ranges by start key for sequential tree access
+        const sorted_ranges = walloc.alloc(KeyRange, ranges.len) catch @panic("talon: alloc failed");
+        @memcpy(sorted_ranges, ranges);
+        std.sort.pdq(KeyRange, sorted_ranges, {}, keyRangeLessThan);
+
+        // Collect keys from all ranges via sorted sequential tree iteration
+        var range_deletes = ManagedArrayList(Mutation).init(walloc);
+        for (sorted_ranges) |r| {
+            var iter = self.db.tree.newIterator(r.start, r.end);
+            if (iter.first()) {
+                while (true) {
+                    const k = walloc.dupe(u8, iter.key()) catch @panic("talon: alloc failed");
+                    range_deletes.append(.{ .key = k, .value = null }) catch @panic("talon: alloc failed");
+                    if (!iter.next()) break;
+                }
+            }
+        }
+
+        if (range_deletes.items.len == 0) return existing;
+
+        // Sort range deletes and dedup
+        std.sort.pdq(Mutation, range_deletes.items, {}, mutationLessThan);
+        const deduped = dedupMutations(range_deletes.items);
+
+        // Merge with existing sorted mutations (point mutations win)
+        const merged = walloc.alloc(Mutation, existing.len + deduped.len) catch @panic("talon: alloc failed");
+        var mi: usize = 0;
+        var ei: usize = 0;
+        var di: usize = 0;
+        while (ei < existing.len and di < deduped.len) {
+            const cmp = std.mem.order(u8, existing[ei].key, deduped[di].key);
+            if (cmp == .lt) {
+                merged[mi] = existing[ei];
+                ei += 1;
+            } else if (cmp == .gt) {
+                merged[mi] = deduped[di];
+                di += 1;
+            } else {
+                merged[mi] = existing[ei]; // point mutation wins over range delete
+                ei += 1;
+                di += 1;
+            }
+            mi += 1;
+        }
+        while (ei < existing.len) : (ei += 1) {
+            merged[mi] = existing[ei];
+            mi += 1;
+        }
+        while (di < deduped.len) : (di += 1) {
+            merged[mi] = deduped[di];
+            mi += 1;
+        }
+        return merged[0..mi];
+    }
+
+    fn keyRangeLessThan(_: void, a: KeyRange, b: KeyRange) bool {
+        return std.mem.order(u8, a.start, b.start) == .lt;
     }
 
     pub fn close(self: *Batch) void {
@@ -3075,4 +3147,177 @@ test "crc64" {
     try std.testing.expect(a != 0);
     // Different data should produce different checksums
     try std.testing.expect(crc64("hello") != crc64("world"));
+}
+
+test "deleteRange basic" {
+    const db = try openTestDB("delrange");
+    defer closeTestDB(db, "delrange");
+
+    const b = db.newBatch();
+    b.set("a", "1");
+    b.set("b", "2");
+    b.set("c", "3");
+    b.set("d", "4");
+    b.set("e", "5");
+    b.commit();
+    db.closeBatch(b);
+
+    const b2 = db.newBatch();
+    b2.deleteRange("b", "e"); // deletes b, c, d
+    b2.commit();
+    db.closeBatch(b2);
+
+    const va = db.get("a");
+    defer if (va) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("1", va.?);
+
+    try std.testing.expect(db.get("b") == null);
+    try std.testing.expect(db.get("c") == null);
+    try std.testing.expect(db.get("d") == null);
+
+    const ve = db.get("e");
+    defer if (ve) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("5", ve.?);
+}
+
+test "deleteRange empty range" {
+    const db = try openTestDB("delrange-empty");
+    defer closeTestDB(db, "delrange-empty");
+
+    const b = db.newBatch();
+    b.set("a", "1");
+    b.set("z", "2");
+    b.commit();
+    db.closeBatch(b);
+
+    // Range with no matching keys
+    const b2 = db.newBatch();
+    b2.deleteRange("m", "n");
+    b2.commit();
+    db.closeBatch(b2);
+
+    const va = db.get("a");
+    defer if (va) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("1", va.?);
+
+    const vz = db.get("z");
+    defer if (vz) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("2", vz.?);
+}
+
+test "deleteRange with point mutations in same batch" {
+    const db = try openTestDB("delrange-mixed");
+    defer closeTestDB(db, "delrange-mixed");
+
+    const b = db.newBatch();
+    b.set("j|001", "job1");
+    b.set("j|002", "job2");
+    b.set("j|003", "job3");
+    b.set("jp|001", "pay1");
+    b.set("jp|002", "pay2");
+    b.set("rl|001|0", "idx1");
+    b.set("rl|002|0", "idx2");
+    b.commit();
+    db.closeBatch(b);
+
+    // Mix of point deletes + range deletes + a set (override within range)
+    const b2 = db.newBatch();
+    b2.delete("j|001");
+    b2.delete("jp|001");
+    b2.deleteRange("rl|001|", "rl|001~"); // range delete for rl|001|*
+    b2.deleteRange("rl|002|", "rl|002~"); // range delete for rl|002|*
+    b2.set("rl|002|0", "override"); // point set overrides range delete
+    b2.commit();
+    db.closeBatch(b2);
+
+    try std.testing.expect(db.get("j|001") == null);
+    try std.testing.expect(db.get("jp|001") == null);
+    try std.testing.expect(db.get("rl|001|0") == null);
+
+    // Point SET should win over range delete
+    const v_override = db.get("rl|002|0");
+    defer if (v_override) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("override", v_override.?);
+
+    // Unaffected keys remain
+    const v2 = db.get("j|002");
+    defer if (v2) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("job2", v2.?);
+}
+
+test "deleteRange bulk (Corvo purge pattern)" {
+    const db = try openTestDB("delrange-bulk");
+    defer closeTestDB(db, "delrange-bulk");
+
+    var key_buf: [64]u8 = undefined;
+    var val_buf: [32]u8 = undefined;
+
+    // Populate 500 jobs with related keys
+    {
+        const b = db.newBatch();
+        for (0..500) |i| {
+            var k = std.fmt.bufPrint(&key_buf, "j|{d:0>6}", .{i}) catch unreachable;
+            const v = std.fmt.bufPrint(&val_buf, "job-{d}", .{i}) catch unreachable;
+            b.set(k, v);
+
+            k = std.fmt.bufPrint(&key_buf, "jp|{d:0>6}", .{i}) catch unreachable;
+            b.set(k, "payload");
+
+            if (i % 3 == 0) {
+                k = std.fmt.bufPrint(&key_buf, "rl|{d:0>6}|0", .{i}) catch unreachable;
+                b.set(k, "idx");
+            }
+        }
+        b.commit();
+        db.closeBatch(b);
+    }
+
+    // Purge first 200 jobs in one batch
+    {
+        const b = db.newBatch();
+        for (0..200) |i| {
+            var k = std.fmt.bufPrint(&key_buf, "j|{d:0>6}", .{i}) catch unreachable;
+            b.delete(k);
+
+            k = std.fmt.bufPrint(&key_buf, "jp|{d:0>6}", .{i}) catch unreachable;
+            b.delete(k);
+
+            const rs = std.fmt.bufPrint(&key_buf, "rl|{d:0>6}|", .{i}) catch unreachable;
+            var end_buf: [64]u8 = undefined;
+            const re = std.fmt.bufPrint(&end_buf, "rl|{d:0>6}~", .{i}) catch unreachable;
+            b.deleteRange(rs, re);
+        }
+        b.commit();
+        db.closeBatch(b);
+    }
+
+    // Verify purged keys are gone
+    for (0..200) |i| {
+        var k = std.fmt.bufPrint(&key_buf, "j|{d:0>6}", .{i}) catch unreachable;
+        try std.testing.expect(db.get(k) == null);
+
+        k = std.fmt.bufPrint(&key_buf, "jp|{d:0>6}", .{i}) catch unreachable;
+        try std.testing.expect(db.get(k) == null);
+
+        if (i % 3 == 0) {
+            k = std.fmt.bufPrint(&key_buf, "rl|{d:0>6}|0", .{i}) catch unreachable;
+            try std.testing.expect(db.get(k) == null);
+        }
+    }
+
+    // Verify surviving keys
+    for (200..500) |i| {
+        var k = std.fmt.bufPrint(&key_buf, "j|{d:0>6}", .{i}) catch unreachable;
+        const v = db.get(k);
+        defer if (v) |val| std.testing.allocator.free(val);
+        const expected = std.fmt.bufPrint(&val_buf, "job-{d}", .{i}) catch unreachable;
+        try std.testing.expectEqualStrings(expected, v.?);
+
+        if (i % 3 == 0) {
+            k = std.fmt.bufPrint(&key_buf, "rl|{d:0>6}|0", .{i}) catch unreachable;
+            const rv = db.get(k);
+            defer if (rv) |val| std.testing.allocator.free(val);
+            try std.testing.expectEqualStrings("idx", rv.?);
+        }
+    }
 }

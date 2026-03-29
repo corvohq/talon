@@ -36,6 +36,7 @@ pub fn main() !void {
     try benchGet(false);
     try benchScan(false);
     try benchApplyPipeline(500, false);
+    try benchPurgeBatch();
 
     header("=== sync: true (io_uring fdatasync) ===");
     try benchInsert(5_000, true);
@@ -257,6 +258,107 @@ fn benchApplyPipeline(iterations: usize, sync: bool) !void {
     }
     const elapsed = timer.read();
     printResult("ApplyPipeline(64 ops)", iterations, elapsed);
+}
+
+/// Simulates Corvo's purge workload:
+/// - Pre-populate 75k keys under j| prefix (+ some under jp|, d|, rl|, gl|, tl|)
+/// - Batch-delete 4,096 "jobs", each involving ~6 deletes:
+///   point deletes for j|{id}, jp|{id}, d|{ts}{id}
+///   range deletes for rl|{id}, gl|{id}, tl|{id}
+fn benchPurgeBatch() !void {
+    const db_path = "/tmp/talon-zig-bench-purge.db";
+    defer cleanup(db_path);
+    cleanup(db_path);
+
+    const db = try talon.DB.open(allocator, db_path, .{ .sync = false });
+    defer db.close();
+
+    const total_jobs: usize = 18_000;
+    const purge_count: usize = 4_096;
+
+    var key_buf: [128]u8 = undefined;
+    var val_buf: [64]u8 = undefined;
+
+    // --- Populate ---
+    // Insert jobs in batches of 1000
+    {
+        var i: usize = 0;
+        while (i < total_jobs) {
+            const b = db.newBatch();
+            const end = @min(i + 500, total_jobs);
+            while (i < end) : (i += 1) {
+                // j|{id} - job key
+                var key = std.fmt.bufPrint(&key_buf, "j|{d:0>10}", .{i}) catch unreachable;
+                var val = std.fmt.bufPrint(&val_buf, "job-data-{d:0>10}", .{i}) catch unreachable;
+                b.set(key, val);
+
+                // jp|{id} - payload key
+                key = std.fmt.bufPrint(&key_buf, "jp|{d:0>10}", .{i}) catch unreachable;
+                val = std.fmt.bufPrint(&val_buf, "payload-{d:0>10}", .{i}) catch unreachable;
+                b.set(key, val);
+
+                // d|{ts}{id} - dead index key
+                key = std.fmt.bufPrint(&key_buf, "d|{d:0>10}{d:0>10}", .{ 1000000 + i, i }) catch unreachable;
+                val = std.fmt.bufPrint(&val_buf, "dead-{d}", .{i}) catch unreachable;
+                b.set(key, val);
+
+                // rl|{id}|0 - one read index entry per job (some jobs)
+                if (i % 3 == 0) {
+                    key = std.fmt.bufPrint(&key_buf, "rl|{d:0>10}|0", .{i}) catch unreachable;
+                    b.set(key, "idx");
+                }
+
+                // tl|{id}|0 - one tag index entry per job (some jobs)
+                if (i % 5 == 0) {
+                    key = std.fmt.bufPrint(&key_buf, "tl|{d:0>10}|0", .{i}) catch unreachable;
+                    b.set(key, "tag");
+                }
+            }
+            b.commit();
+            db.closeBatch(b);
+        }
+    }
+
+    // --- Purge 4,096 jobs in a single batch ---
+    {
+        var timer = try Timer.start();
+
+        const b = db.newBatch();
+        for (0..purge_count) |i| {
+            // 3 point deletes
+            var key = std.fmt.bufPrint(&key_buf, "j|{d:0>10}", .{i}) catch unreachable;
+            b.delete(key);
+
+            key = std.fmt.bufPrint(&key_buf, "jp|{d:0>10}", .{i}) catch unreachable;
+            b.delete(key);
+
+            key = std.fmt.bufPrint(&key_buf, "d|{d:0>10}{d:0>10}", .{ 1000000 + i, i }) catch unreachable;
+            b.delete(key);
+
+            // 3 range deletes (rl|{id}|, gl|{id}|, tl|{id}|)
+            // Range deletes use '~' as upper bound terminator (just past '|' in ASCII)
+            var range_start = std.fmt.bufPrint(&key_buf, "rl|{d:0>10}|", .{i}) catch unreachable;
+            var range_end_buf: [128]u8 = undefined;
+            var range_end = std.fmt.bufPrint(&range_end_buf, "rl|{d:0>10}~", .{i}) catch unreachable;
+            b.deleteRange(range_start, range_end);
+
+            range_start = std.fmt.bufPrint(&key_buf, "gl|{d:0>10}|", .{i}) catch unreachable;
+            range_end = std.fmt.bufPrint(&range_end_buf, "gl|{d:0>10}~", .{i}) catch unreachable;
+            b.deleteRange(range_start, range_end);
+
+            range_start = std.fmt.bufPrint(&key_buf, "tl|{d:0>10}|", .{i}) catch unreachable;
+            range_end = std.fmt.bufPrint(&range_end_buf, "tl|{d:0>10}~", .{i}) catch unreachable;
+            b.deleteRange(range_start, range_end);
+        }
+        b.commit();
+        db.closeBatch(b);
+
+        const elapsed = timer.read();
+        print("\n--- Purge Batch (Corvo-style) ---\n", .{});
+        print("Purged {d} jobs ({d} point deletes + {d} range deletes)\n", .{ purge_count, purge_count * 3, purge_count * 3 });
+        print("Total time: {d}ms\n", .{elapsed / std.time.ns_per_ms});
+        printResult("PurgeBatch", purge_count, elapsed);
+    }
 }
 
 // --- Helpers ---
