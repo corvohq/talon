@@ -10,7 +10,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+/// TigerStyle: assertions are production safety nets, not debug-only hints.
+/// Always panics on failure — never compiles to unreachable in ReleaseFast.
+inline fn assert(ok: bool) void {
+    if (!ok) {
+        @branchHint(.cold);
+        @panic("talon: assertion failure");
+    }
+}
 
 fn ManagedArrayList(comptime T: type) type {
     return std.array_list.AlignedManaged(T, null);
