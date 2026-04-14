@@ -2579,8 +2579,9 @@ pub const DB = struct {
     // TigerStyle: pre-allocated write arena backing buffer — reused every commit
     write_buf: []u8 = &.{},
 
-    // io_uring ring for async fdatasync when sync=true
-    ring: ?linux.IoUring = null,
+    // io_uring ring for async fdatasync when sync=true (Linux only).
+    ring: if (builtin.os.tag == .linux) ?linux.IoUring else void =
+        if (builtin.os.tag == .linux) null else {},
 
     pub fn open(allocator: Allocator, path: []const u8, opts: Options) !*DB {
         const o = opts;
@@ -2598,11 +2599,15 @@ pub const DB = struct {
 
         const write_buf = try allocator.alloc(u8, write_arena_size);
 
-        // Initialize io_uring for sync mode (4 SQEs: 2 fdatasync + meta write + fdatasync)
-        var ring: ?linux.IoUring = null;
-        if (o.sync) {
-            ring = linux.IoUring.init(4, 0) catch @panic("talon: io_uring init failed");
-        }
+        // Initialize io_uring for sync mode on Linux (4 SQEs: 2 fdatasync + meta write + fdatasync).
+        // On other platforms, fall back to std.posix.fsync — no io_uring available.
+        const ring_val = if (comptime builtin.os.tag == .linux) blk: {
+            var r: ?linux.IoUring = null;
+            if (o.sync) {
+                r = linux.IoUring.init(4, 0) catch @panic("talon: io_uring init failed");
+            }
+            break :blk r;
+        } else {};
 
         const db = try allocator.create(DB);
         db.* = .{
@@ -2612,48 +2617,46 @@ pub const DB = struct {
             .vlog = vlog,
             .opts = o,
             .write_buf = write_buf,
-            .ring = ring,
+            .ring = ring_val,
         };
         db.tree = BTree.init(&db.file, o.page_size, allocator);
         return db;
     }
 
-    /// Submit parallel fdatasync for data file and vlog via io_uring.
-    /// Single submit_and_wait syscall for both fsyncs.
+    /// Sync data file and vlog. Linux uses io_uring for parallel fsync in one
+    /// syscall; other platforms fall back to sequential std.posix.fsync.
     fn syncDataAndVlog(self: *DB) void {
-        var ring = &(self.ring.?);
-
-        // Queue fdatasync for data file
-        _ = ring.fsync(0, self.file.file.handle, linux.IORING_FSYNC_DATASYNC) catch
-            @panic("talon: io_uring queue fsync failed");
-
-        // Queue fdatasync for vlog (runs in parallel with data fsync)
-        _ = ring.fsync(1, self.vlog.file.handle, linux.IORING_FSYNC_DATASYNC) catch
-            @panic("talon: io_uring queue fsync failed");
-
-        // One syscall, wait for both completions
-        _ = ring.submit_and_wait(2) catch @panic("talon: io_uring submit failed");
-
-        // Drain CQEs
-        var cqes: [2]linux.io_uring_cqe = undefined;
-        _ = ring.copy_cqes(&cqes, 2) catch @panic("talon: io_uring cqe read failed");
-        for (&cqes) |*cqe| {
-            if (cqe.res < 0) @panic("talon: io_uring fsync failed");
+        if (comptime builtin.os.tag == .linux) {
+            var ring = &(self.ring.?);
+            _ = ring.fsync(0, self.file.file.handle, linux.IORING_FSYNC_DATASYNC) catch
+                @panic("talon: io_uring queue fsync failed");
+            _ = ring.fsync(1, self.vlog.file.handle, linux.IORING_FSYNC_DATASYNC) catch
+                @panic("talon: io_uring queue fsync failed");
+            _ = ring.submit_and_wait(2) catch @panic("talon: io_uring submit failed");
+            var cqes: [2]linux.io_uring_cqe = undefined;
+            _ = ring.copy_cqes(&cqes, 2) catch @panic("talon: io_uring cqe read failed");
+            for (&cqes) |*cqe| {
+                if (cqe.res < 0) @panic("talon: io_uring fsync failed");
+            }
+        } else {
+            std.posix.fsync(self.file.file.handle) catch @panic("talon: fsync failed");
+            std.posix.fsync(self.vlog.file.handle) catch @panic("talon: fsync failed");
         }
     }
 
-    /// Submit fdatasync for data file only (meta commit point).
+    /// Sync data file (meta commit point).
     fn syncMeta(self: *DB) void {
-        var ring = &(self.ring.?);
-
-        _ = ring.fsync(0, self.file.file.handle, linux.IORING_FSYNC_DATASYNC) catch
-            @panic("talon: io_uring queue meta fsync failed");
-
-        _ = ring.submit_and_wait(1) catch @panic("talon: io_uring submit failed");
-
-        var cqes: [1]linux.io_uring_cqe = undefined;
-        _ = ring.copy_cqes(&cqes, 1) catch @panic("talon: io_uring cqe read failed");
-        if (cqes[0].res < 0) @panic("talon: io_uring meta fsync failed");
+        if (comptime builtin.os.tag == .linux) {
+            var ring = &(self.ring.?);
+            _ = ring.fsync(0, self.file.file.handle, linux.IORING_FSYNC_DATASYNC) catch
+                @panic("talon: io_uring queue meta fsync failed");
+            _ = ring.submit_and_wait(1) catch @panic("talon: io_uring submit failed");
+            var cqes: [1]linux.io_uring_cqe = undefined;
+            _ = ring.copy_cqes(&cqes, 1) catch @panic("talon: io_uring cqe read failed");
+            if (cqes[0].res < 0) @panic("talon: io_uring meta fsync failed");
+        } else {
+            std.posix.fsync(self.file.file.handle) catch @panic("talon: meta fsync failed");
+        }
     }
 
     pub fn getOwned(self: *DB, allocator: Allocator, key_in: []const u8) ?[]u8 {
@@ -2772,7 +2775,9 @@ pub const DB = struct {
         self.tree.deinit();
         self.file.close();
         self.vlog.close();
-        if (self.ring) |*ring| ring.deinit();
+        if (comptime builtin.os.tag == .linux) {
+            if (self.ring) |*ring| ring.deinit();
+        }
         if (self.write_buf.len > 0) self.allocator.free(self.write_buf);
         const alloc = self.allocator;
         self.rwlock.unlock();
