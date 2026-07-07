@@ -27,7 +27,16 @@ fn ManagedArrayList(comptime T: type) type {
 // Constants
 // ============================================================================
 
-pub const page_header_size: usize = 16;
+/// Page header layout:
+///   [0..2]   flags
+///   [2..4]   count
+///   [4..8]   cell_data_used
+///   [8..16]  next
+///   [16..24] checksum (crc64 over the page with this field zeroed)
+/// Cell data begins at page_header_size. Growing this constant propagates to all
+/// offset math; the checksum lives in the last 8 header bytes.
+pub const page_header_size: usize = 24;
+const page_checksum_off: usize = 16;
 
 const page_type_internal: u16 = 0x02;
 const page_type_leaf: u16 = 0x03;
@@ -90,13 +99,51 @@ const crc64_table: [256]u64 = blk: {
     break :blk table;
 };
 
-fn crc64(data: []const u8) u64 {
-    var crc: u64 = 0;
+fn crc64Cont(crc_in: u64, data: []const u8) u64 {
+    var crc: u64 = crc_in;
     for (data) |b| {
         const idx: u8 = @truncate(crc ^ b);
         crc = crc64_table[idx] ^ (crc >> 8);
     }
     return crc;
+}
+
+fn crc64(data: []const u8) u64 {
+    return crc64Cont(0, data);
+}
+
+// ============================================================================
+// Page checksums
+// ============================================================================
+//
+// Every page write stamps a crc64 over the whole page with the checksum field
+// (bytes [16..24]) treated as zero. Reads recompute and compare; a mismatch is
+// a boundary error (error.PageCorrupt), never a panic and never garbage.
+
+/// Compute the page checksum without mutating `buf`: crc64 over the page bytes
+/// with the 8-byte checksum field logically zeroed.
+fn pageChecksum(buf: []const u8, page_size: usize) u64 {
+    assert(buf.len >= page_size);
+    const zeros = [_]u8{0} ** 8;
+    var crc = crc64Cont(0, buf[0..page_checksum_off]);
+    crc = crc64Cont(crc, &zeros);
+    crc = crc64Cont(crc, buf[page_checksum_off + 8 .. page_size]);
+    return crc;
+}
+
+/// Stamp the checksum into a mutable page buffer, in place, before writing.
+fn setPageChecksum(buf: []u8, page_size: usize) void {
+    assert(buf.len >= page_size);
+    @memset(buf[page_checksum_off..][0..8], 0);
+    const crc = crc64(buf[0..page_size]);
+    std.mem.writeInt(u64, buf[page_checksum_off..][0..8], crc, .little);
+}
+
+/// Verify a page's stored checksum against a recomputation.
+fn pageChecksumValid(buf: []const u8, page_size: usize) bool {
+    if (buf.len < page_size) return false;
+    const stored = std.mem.readInt(u64, buf[page_checksum_off..][0..8], .little);
+    return stored == pageChecksum(buf, page_size);
 }
 
 // ============================================================================
@@ -292,6 +339,8 @@ const Page = struct {
 
 fn decodePage(allocator: Allocator, id: u64, buf: []const u8, page_size: usize) !Page {
     assert(buf.len >= page_header_size);
+    // TigerStyle: a corrupt page from disk is a boundary → error, not garbage.
+    if (!pageChecksumValid(buf, page_size)) return error.PageCorrupt;
     const count: usize = std.mem.readInt(u16, buf[2..4], .little);
     const slot_bytes = count * 2;
     const slot_start = page_size - slot_bytes;
@@ -499,16 +548,18 @@ const DbFile = struct {
             .allocator = allocator,
         };
 
-        // Read existing meta or initialize
-        var has_meta = false;
-        if (df.file_size >= @as(i64, @intCast(page_size * 2))) {
-            if (readMetaPages(&df)) |m| {
-                df.meta = m;
-                has_meta = true;
-            }
-        }
-        if (!has_meta) {
+        // Recovery: a genuinely empty file is a fresh DB; any non-empty file must
+        // yield a valid, root-verifiable meta or we refuse to touch it. We NEVER
+        // re-initialize (wipe) an existing-but-unreadable file — that would be
+        // silent data loss. Corruption is a boundary error, not a reset.
+        if (df.file_size == 0) {
             try df.initNew();
+        } else {
+            df.meta = recoverMeta(&df) catch |err| {
+                allocator.free(df.path);
+                allocator.free(df.meta_write_buf);
+                return err;
+            };
         }
 
         df.mmapFile() catch {}; // mmap is optional, fallback to pread
@@ -522,13 +573,13 @@ const DbFile = struct {
             try self.grow(min_size);
         }
 
-        // Write empty root leaf at page 2
+        // Write empty root leaf at page 2 (checksummed via writePage).
         const page_buf = try self.allocator.alloc(u8, ps);
         defer self.allocator.free(page_buf);
         @memset(page_buf, 0);
         const empty_slots = [_]u16{};
         encodePageInto(page_buf, ps, page_type_leaf, 0, 0, &.{}, &empty_slots);
-        try pwriteAll(self.file, page_buf, @intCast(ps * 2));
+        self.writePage(2, page_buf);
 
         // Write initial meta to both pages
         const m = Meta{
@@ -602,13 +653,19 @@ const DbFile = struct {
         return buf;
     }
 
-    fn writePage(self: *DbFile, id: u64, buf: []const u8) void {
+    /// Write a full page, stamping its checksum in place first. `buf` must be a
+    /// mutable, page-sized scratch buffer owned by the caller (the checksum field
+    /// is overwritten). This is the single chokepoint for page writes, so every
+    /// page reaching disk is checksummed.
+    fn writePage(self: *DbFile, id: u64, buf: []u8) void {
+        assert(buf.len >= self.page_size);
+        setPageChecksum(buf, self.page_size);
         const offset: u64 = id * @as(u64, @intCast(self.page_size));
         const needed: i64 = @intCast(offset + self.page_size);
         if (needed > self.file_size) {
             self.grow(needed) catch @panic("talon: file grow failed");
         }
-        pwriteAll(self.file, buf, offset) catch @panic("talon: page write failed");
+        pwriteAll(self.file, buf[0..self.page_size], offset) catch @panic("talon: page write failed");
     }
 
     fn writeMetaPage(self: *DbFile, slot: usize, m: *const Meta) void {
@@ -706,6 +763,67 @@ const DbFile = struct {
     }
 };
 
+/// Decode a single meta slot (0 or 1). Returns null if absent/corrupt.
+fn readMetaSlot(df: *const DbFile, slot: usize) ?Meta {
+    assert(slot <= 1);
+    var buf: [meta_size]u8 = undefined;
+    const offset: u64 = @intCast(slot * df.page_size);
+    preadAll(df.file, &buf, offset) catch return null;
+    return decodeMeta(&buf);
+}
+
+/// Verify that the meta's root page exists in the file and passes its checksum.
+fn rootPageValid(df: *const DbFile, m: Meta) bool {
+    const ps = df.page_size;
+    // Pages 0 and 1 are the meta slots; a real root lives at page >= 2.
+    if (m.root < 2) return false;
+    const end: u64 = (m.root + 1) * @as(u64, @intCast(ps));
+    if (@as(i64, @intCast(end)) > df.file_size) return false;
+    const buf = df.allocator.alloc(u8, ps) catch return false;
+    defer df.allocator.free(buf);
+    const offset: u64 = m.root * @as(u64, @intCast(ps));
+    preadAll(df.file, buf, offset) catch return false;
+    return pageChecksumValid(buf, ps);
+}
+
+/// Recover the committed meta for an existing (non-empty) file. Picks the higher
+/// tx_id whose root page passes its checksum; if the newest root is torn, falls
+/// back to the previous committed snapshot (whose pages copy-on-write left
+/// intact). Returns error.Corrupt rather than ever re-initializing the file.
+fn recoverMeta(df: *const DbFile) !Meta {
+    if (df.file_size < @as(i64, @intCast(df.page_size * 2))) return error.Corrupt;
+
+    const m0 = readMetaSlot(df, 0);
+    const m1 = readMetaSlot(df, 1);
+
+    var best: ?Meta = null;
+    var other: ?Meta = null;
+    if (m0) |a| {
+        if (m1) |b| {
+            if (b.tx_id > a.tx_id) {
+                best = b;
+                other = a;
+            } else {
+                best = a;
+                other = b;
+            }
+        } else {
+            best = a;
+        }
+    } else if (m1) |b| {
+        best = b;
+    }
+
+    if (best) |bm| {
+        if (rootPageValid(df, bm)) return bm;
+        // Newest meta's root is unreadable — fall back to the previous snapshot.
+        if (other) |om| {
+            if (rootPageValid(df, om)) return om;
+        }
+    }
+    return error.Corrupt;
+}
+
 fn readMetaPages(df: *const DbFile) ?Meta {
     var buf0: [4096]u8 = undefined;
     var buf1: [4096]u8 = undefined;
@@ -746,6 +864,10 @@ const BTree = struct {
     root: u64,
     encode_buf: ?[]u8 = null,
     allocator: Allocator,
+    /// page_count at the start of the current commit's tree work. Any page with
+    /// id >= this was allocated this txn and may be written in place; a page
+    /// below this belongs to the committed snapshot and must be copied on write.
+    txn_start_page_count: u64 = 0,
 
     fn init(file: *DbFile, page_size: usize, allocator: Allocator) BTree {
         assert(file.meta.root != 0);
@@ -757,17 +879,42 @@ const BTree = struct {
         };
     }
 
+    /// Begin a commit's tree work: snapshot the page-count boundary that divides
+    /// committed pages (copy-on-write) from this-txn pages (mutable in place).
+    fn beginTxn(self: *BTree) void {
+        self.txn_start_page_count = self.file.meta.page_count;
+        self.root = self.file.meta.root;
+    }
+
+    /// True if `id` was allocated during the current txn (safe to write in place).
+    fn isThisTxn(self: *const BTree, id: u64) bool {
+        return id >= self.txn_start_page_count;
+    }
+
+    /// Return the physical id to write a modified page to. A committed page is
+    /// cloned to a fresh append-only page (leaving the original intact for the
+    /// previous snapshot); a this-txn page is written in place.
+    fn cowTarget(self: *BTree, old_id: u64) u64 {
+        if (self.isThisTxn(old_id)) return old_id;
+        return self.file.allocPage();
+    }
+
     fn deinit(self: *BTree) void {
         if (self.encode_buf) |buf| self.allocator.free(buf);
     }
 
     // --- Zero-alloc get via mmap ---
 
-    fn get(self: *const BTree, key: []const u8, vl: *const ValueLog, alloc: Allocator) ?[]u8 {
+    fn get(self: *const BTree, key: []const u8, vl: *const ValueLog, alloc: Allocator) !?[]u8 {
         var pgid = self.root;
+        var depth: usize = 0;
         while (true) {
+            // TigerStyle: bound the descent; a cycle/over-deep tree is corruption.
+            if (depth > max_tree_depth) return error.PageCorrupt;
+            depth += 1;
             const raw = self.file.readPageRaw(pgid) orelse
                 return self.getSlow(key, vl, pgid, alloc);
+            if (!pageChecksumValid(raw, self.page_size)) return error.PageCorrupt;
 
             const flags = std.mem.readInt(u16, raw[0..2], .little);
             const count: usize = std.mem.readInt(u16, raw[2..4], .little);
@@ -783,11 +930,15 @@ const BTree = struct {
         }
     }
 
-    fn getSlow(self: *const BTree, key: []const u8, vl: *const ValueLog, start_pgid: u64, alloc: Allocator) ?[]u8 {
+    fn getSlow(self: *const BTree, key: []const u8, vl: *const ValueLog, start_pgid: u64, alloc: Allocator) !?[]u8 {
         var pgid = start_pgid;
+        var depth: usize = 0;
         while (true) {
-            const buf = self.file.readPage(alloc, pgid) catch return null;
+            if (depth > max_tree_depth) return error.PageCorrupt;
+            depth += 1;
+            const buf = self.file.readPage(alloc, pgid) catch return error.PageCorrupt;
             defer alloc.free(buf);
+            if (!pageChecksumValid(buf, self.page_size)) return error.PageCorrupt;
             const flags = std.mem.readInt(u16, buf[0..2], .little);
             const count: usize = std.mem.readInt(u16, buf[2..4], .little);
             const cell_data = buf[page_header_size..];
@@ -803,10 +954,14 @@ const BTree = struct {
     /// Zero-alloc get: copies value into caller's fixed buffer. No heap allocation.
     /// Returns a subslice of `out` containing the value, or null if not found.
     /// Falls back to null if mmap is unavailable (use get() with allocator instead).
-    fn getInto(self: *const BTree, key: []const u8, vl: *const ValueLog, out: []u8) ?[]const u8 {
+    fn getInto(self: *const BTree, key: []const u8, vl: *const ValueLog, out: []u8) !?[]const u8 {
         var pgid = self.root;
+        var depth: usize = 0;
         while (true) {
+            if (depth > max_tree_depth) return error.PageCorrupt;
+            depth += 1;
             const raw = self.file.readPageRaw(pgid) orelse return null;
+            if (!pageChecksumValid(raw, self.page_size)) return error.PageCorrupt;
 
             const flags = std.mem.readInt(u16, raw[0..2], .little);
             const count: usize = std.mem.readInt(u16, raw[2..4], .little);
@@ -859,33 +1014,25 @@ const BTree = struct {
         }
         assert(depth > 0 and depth <= max_tree_depth);
 
-        // TigerStyle: try in-place raw insert first (no decode/encode, no allocation)
-        if (self.tryInsertRaw(raw_path[depth - 1].id, key, value, is_vlog, vlog_off, vlog_len)) {
-            return;
+        var ids: [max_tree_depth]u64 = undefined;
+        var idxs: [max_tree_depth]usize = undefined;
+        for (0..depth) |i| {
+            ids[i] = raw_path[i].id;
+            idxs[i] = raw_path[i].index;
+        }
+        const leaf_id = ids[depth - 1];
+
+        // Fast path: a new key that fits in a this-txn leaf can be written in
+        // place with no decode/encode. A committed leaf must be copied on write,
+        // so it falls through to the path-copying commit below.
+        if (self.isThisTxn(leaf_id)) {
+            if (self.tryInsertRaw(leaf_id, key, value, is_vlog, vlog_off, vlog_len)) return;
         }
 
-        // Fall back to full decode/encode path (updates, splits)
-        var leaf = self.readPageDecoded(arena, raw_path[depth - 1].id);
+        // Full decode/encode path (updates, committed-leaf COW, splits).
+        var leaf = self.readPageDecoded(arena, leaf_id);
         self.insertIntoLeaf(arena, &leaf, key, value, is_vlog, vlog_off, vlog_len);
-
-        if (self.pageUsed(&leaf) <= self.page_size - page_header_size) {
-            leaf.dirty = true;
-            self.writePageEncoded(&leaf);
-            return;
-        }
-
-        // Split needed: decode parent pages on demand
-        var path: [max_tree_depth]PathEntry = undefined;
-        for (0..depth - 1) |i| {
-            path[i] = .{
-                .page = self.readPageDecoded(arena, raw_path[i].id),
-                .id = raw_path[i].id,
-                .index = raw_path[i].index,
-                .decoded = true,
-            };
-        }
-        path[depth - 1] = .{ .page = leaf, .id = raw_path[depth - 1].id, .index = 0, .decoded = true };
-        self.splitUpward(arena, path[0..depth]);
+        self.commitCow(arena, ids[0..depth], idxs[0..depth], depth, leaf);
     }
 
     /// In-place raw insert: operates directly on page bytes, no decode/encode.
@@ -991,71 +1138,65 @@ const BTree = struct {
     }
 
     fn insertSlow(self: *BTree, key: []const u8, value: []const u8, is_vlog: bool, vlog_off: u64, vlog_len: u32, arena: Allocator, partial_path: []const RawPathEntry, partial_depth: usize, start_pgid: u64) void {
-        var path: [max_tree_depth]PathEntry = undefined;
+        var ids: [max_tree_depth]u64 = undefined;
+        var idxs: [max_tree_depth]usize = undefined;
         var depth: usize = 0;
         for (0..partial_depth) |i| {
-            path[i] = .{
-                .page = self.readPageDecoded(arena, partial_path[i].id),
-                .id = partial_path[i].id,
-                .index = partial_path[i].index,
-                .decoded = true,
-            };
+            ids[depth] = partial_path[i].id;
+            idxs[depth] = partial_path[i].index;
             depth += 1;
         }
 
         var pgid = start_pgid;
+        var leaf: Page = undefined;
         while (true) {
             var p = self.readPageDecoded(arena, pgid);
             if (p.isLeaf()) {
-                path[depth] = .{ .page = p, .id = pgid, .index = 0, .decoded = true };
+                ids[depth] = pgid;
+                idxs[depth] = 0;
                 depth += 1;
+                leaf = p;
                 break;
             }
-            const result = searchInternalDecoded(&p);
-            _ = result;
-            // Walk using decoded pages
             const cells = parseInternalCells(arena, &p);
             const idx = binarySearchInternal(cells, key);
-            path[depth] = .{ .page = p, .id = pgid, .index = idx, .decoded = true };
+            ids[depth] = pgid;
+            idxs[depth] = idx;
             depth += 1;
             pgid = cells[idx].child;
         }
 
-        var leaf = &path[depth - 1].page;
-        self.insertIntoLeaf(arena, leaf, key, value, is_vlog, vlog_off, vlog_len);
-
-        if (self.pageUsed(leaf) <= self.page_size - page_header_size) {
-            leaf.dirty = true;
-            self.writePageEncoded(leaf);
-            return;
-        }
-        self.splitUpward(arena, path[0..depth]);
+        self.insertIntoLeaf(arena, &leaf, key, value, is_vlog, vlog_off, vlog_len);
+        self.commitCow(arena, ids[0..depth], idxs[0..depth], depth, leaf);
     }
 
     fn remove(self: *BTree, key: []const u8, arena: Allocator) bool {
-        var path: [max_tree_depth]PathEntry = undefined;
+        var ids: [max_tree_depth]u64 = undefined;
+        var idxs: [max_tree_depth]usize = undefined;
         var depth: usize = 0;
         var pgid = self.root;
 
+        var leaf: Page = undefined;
         while (true) {
             var p = self.readPageDecoded(arena, pgid);
             if (p.isLeaf()) {
-                path[depth] = .{ .page = p, .id = pgid, .index = 0, .decoded = true };
+                ids[depth] = pgid;
+                idxs[depth] = 0;
                 depth += 1;
+                leaf = p;
                 break;
             }
             const cells = parseInternalCells(arena, &p);
             const idx = binarySearchInternal(cells, key);
-            path[depth] = .{ .page = p, .id = pgid, .index = idx, .decoded = true };
+            ids[depth] = pgid;
+            idxs[depth] = idx;
             depth += 1;
             pgid = cells[idx].child;
         }
 
-        var leaf = &path[depth - 1].page;
-        const removed = removeFromLeaf(arena, leaf, key);
+        const removed = removeFromLeaf(arena, &leaf, key);
         if (removed) {
-            leaf.dirty = true;
-            self.writePageEncoded(leaf);
+            self.commitCow(arena, ids[0..depth], idxs[0..depth], depth, leaf);
         }
         return removed;
     }
@@ -1083,8 +1224,10 @@ const BTree = struct {
 
         var idx: usize = 0;
         while (idx < mutations.len) {
-            // Walk tree for mutations[idx]
-            var raw_path: [max_tree_depth]RawPathEntry = undefined;
+            // Walk tree for mutations[idx], recording the descent path (page ids
+            // + chosen child slots) so commitCow can path-copy up to the root.
+            var ids: [max_tree_depth]u64 = undefined;
+            var idxs: [max_tree_depth]usize = undefined;
             var depth: usize = 0;
             var pgid = self.root;
             var leaf_upper: ?[]const u8 = null;
@@ -1100,12 +1243,14 @@ const BTree = struct {
                 const cell_data = raw[page_header_size..];
 
                 if (flags == page_type_leaf) {
-                    raw_path[depth] = .{ .id = pgid, .index = 0 };
+                    ids[depth] = pgid;
+                    idxs[depth] = 0;
                     depth += 1;
                     break;
                 }
                 const result = searchInternalRawIdx(cell_data, count, mutations[idx].key, self.page_size);
-                raw_path[depth] = .{ .id = pgid, .index = result.index };
+                ids[depth] = pgid;
+                idxs[depth] = result.index;
                 depth += 1;
 
                 // Upper bound from ancestor
@@ -1115,42 +1260,31 @@ const BTree = struct {
                 pgid = result.child;
             }
 
-            // Build path
-            var path: [max_tree_depth]PathEntry = undefined;
-            if (used_mmap) {
-                for (0..depth - 1) |i| {
-                    path[i] = .{ .page = undefined, .id = raw_path[i].id, .index = raw_path[i].index, .decoded = false };
-                }
-                const leaf = self.readPageDecoded(arena, raw_path[depth - 1].id);
-                path[depth - 1] = .{ .page = leaf, .id = raw_path[depth - 1].id, .index = 0, .decoded = true };
-            } else {
+            if (!used_mmap) {
+                // Restart the descent through decoded pages (mmap unavailable).
                 leaf_upper = null;
-                for (0..depth) |i| {
-                    path[i] = .{ .page = self.readPageDecoded(arena, raw_path[i].id), .id = raw_path[i].id, .index = raw_path[i].index, .decoded = true };
-                }
-                // Continue walking
+                depth = 0;
+                pgid = self.root;
                 while (true) {
                     var p = self.readPageDecoded(arena, pgid);
                     if (p.isLeaf()) {
-                        path[depth] = .{ .page = p, .id = pgid, .index = 0, .decoded = true };
+                        ids[depth] = pgid;
+                        idxs[depth] = 0;
                         depth += 1;
                         break;
                     }
-                    const cells = parseInternalCells(arena, &p);
-                    const pidx = binarySearchInternal(cells, mutations[idx].key);
-                    path[depth] = .{ .page = p, .id = pgid, .index = pidx, .decoded = true };
+                    const cells_i = parseInternalCells(arena, &p);
+                    const pidx = binarySearchInternal(cells_i, mutations[idx].key);
+                    if (cells_i[pidx].key) |k| leaf_upper = k;
+                    ids[depth] = pgid;
+                    idxs[depth] = pidx;
                     depth += 1;
-                    pgid = cells[pidx].child;
-                }
-                // Compute bounds from decoded pages
-                for (0..depth - 1) |d| {
-                    const cells = parseInternalCells(arena, &path[d].page);
-                    if (cells[path[d].index].key) |k| leaf_upper = k;
+                    pgid = cells_i[pidx].child;
                 }
             }
 
-            var leaf = &path[depth - 1].page;
-            var cells = parseLeafCells(arena, leaf);
+            var leaf = self.readPageDecoded(arena, ids[depth - 1]);
+            var cells = parseLeafCells(arena, &leaf);
 
             // Budget tracking for split safety
             const capacity = self.page_size - page_header_size;
@@ -1217,65 +1351,106 @@ const BTree = struct {
 
             if (!modified) continue;
 
-            // Encode cells back into the page
-            encodeLeafCellsIntoPage(arena, leaf, cells.items);
-
-            if (self.pageUsed(leaf) <= self.page_size - page_header_size) {
-                leaf.dirty = true;
-                self.writePageEncoded(leaf);
-            } else {
-                self.splitUpward(arena, path[0..depth]);
-            }
+            // Encode cells back into the leaf and commit with copy-on-write,
+            // path-copying up to the root (and splitting as needed).
+            encodeLeafCellsIntoPage(arena, &leaf, cells.items);
+            self.commitCow(arena, ids[0..depth], idxs[0..depth], depth, leaf);
         }
     }
 
-    // --- Split ---
-
-    fn splitUpward(self: *BTree, arena: Allocator, path: []PathEntry) void {
-        var i: usize = path.len;
-        while (i > 0) {
-            i -= 1;
-            if (!path[i].decoded) {
-                path[i].page = self.readPageDecoded(arena, path[i].id);
-                path[i].decoded = true;
-            }
-            var p = &path[i].page;
-            if (self.pageUsed(p) <= self.page_size - page_header_size) {
-                if (p.dirty) self.writePageEncoded(p);
-                break;
-            }
-
-            if (p.isLeaf()) {
-                const result = self.splitLeaf(arena, p);
-                if (i == 0) {
-                    self.newRoot(arena, p.id, result.sep_key, result.right_id);
-                } else {
-                    if (!path[i - 1].decoded) {
-                        path[i - 1].page = self.readPageDecoded(arena, path[i - 1].id);
-                        path[i - 1].decoded = true;
-                    }
-                    insertIntoInternal(arena, &path[i - 1].page, result.sep_key, result.right_id);
-                    path[i - 1].page.dirty = true;
-                }
-            } else {
-                const result = self.splitInternal(arena, p);
-                if (i == 0) {
-                    self.newRoot(arena, p.id, result.sep_key, result.right_id);
-                } else {
-                    if (!path[i - 1].decoded) {
-                        path[i - 1].page = self.readPageDecoded(arena, path[i - 1].id);
-                        path[i - 1].decoded = true;
-                    }
-                    insertIntoInternal(arena, &path[i - 1].page, result.sep_key, result.right_id);
-                    path[i - 1].page.dirty = true;
-                }
-            }
-        }
-    }
+    // --- Copy-on-write commit of a modified page up to the root ---
 
     const SplitResult = struct { sep_key: []const u8, right_id: u64 };
+    const CowSplit = struct { left_id: u64, sep_key: []const u8, right_id: u64 };
 
-    fn splitLeaf(self: *BTree, arena: Allocator, p: *Page) SplitResult {
+    /// Commit a decoded, already-modified page into the tree with copy-on-write,
+    /// propagating structural changes to the root.
+    ///
+    /// `ids[0..depth]` are the page ids visited root→leaf; `idxs[i]` is the child
+    /// slot chosen in ids[i] to reach ids[i+1]. `node` is the modified page at
+    /// level `depth-1` (its id == ids[depth-1]). Committed pages on the path are
+    /// cloned (leaving the previous snapshot intact); this-txn pages are updated
+    /// in place. On return, self.root reflects any new root.
+    fn commitCow(self: *BTree, arena: Allocator, ids: []const u64, idxs: []const usize, depth: usize, node: Page) void {
+        assert(depth >= 1 and depth <= max_tree_depth);
+        const capacity = self.page_size - page_header_size;
+
+        var cur_page: Page = node;
+        var cur_level: usize = depth - 1;
+
+        while (true) {
+            const old_id = ids[cur_level];
+            var left_id: u64 = undefined;
+            var split: ?SplitResult = null;
+
+            if (self.pageUsed(&cur_page) <= capacity) {
+                left_id = self.cowWriteNode(&cur_page, old_id);
+            } else {
+                const r = if (cur_page.isLeaf())
+                    self.cowSplitLeaf(arena, &cur_page, old_id)
+                else
+                    self.cowSplitInternal(arena, &cur_page, old_id);
+                left_id = r.left_id;
+                split = .{ .sep_key = r.sep_key, .right_id = r.right_id };
+            }
+
+            if (cur_level == 0) {
+                // Reached the root: grow the tree on split, else adopt the
+                // (possibly cloned) root id.
+                if (split) |s| {
+                    self.newRoot(arena, left_id, s.sep_key, s.right_id);
+                } else {
+                    self.root = left_id;
+                }
+                return;
+            }
+
+            // If the child neither moved nor split, the parent is unaffected.
+            if (left_id == old_id and split == null) return;
+
+            const parent_level = cur_level - 1;
+            var parent = self.readPageDecoded(arena, ids[parent_level]);
+            self.applyChildUpdate(arena, &parent, idxs[parent_level], left_id, split);
+            cur_page = parent;
+            cur_level = parent_level;
+        }
+    }
+
+    /// Write a modified page with copy-on-write; returns the id it was written to
+    /// (a clone if the page belonged to the committed snapshot).
+    fn cowWriteNode(self: *BTree, p: *Page, old_id: u64) u64 {
+        const target = self.cowTarget(old_id);
+        p.id = target;
+        self.writePageEncoded(p);
+        return target;
+    }
+
+    /// Apply a child-pointer update (and optional split insertion) to a decoded
+    /// internal parent, then re-encode it in memory (not yet written).
+    fn applyChildUpdate(self: *BTree, arena: Allocator, parent: *Page, idx: usize, left_id: u64, split: ?SplitResult) void {
+        _ = self;
+        assert(parent.isInternal());
+        const cells = parseInternalCells(arena, parent);
+        assert(idx < cells.len);
+        if (split) |s| {
+            // The child at idx split: repoint it to the left half with the new
+            // separator, and insert the right half immediately after, inheriting
+            // the child's old upper bound.
+            const old_key = cells[idx].key;
+            var list = ManagedArrayList(InternalCell).initCapacity(arena, cells.len + 1) catch
+                @panic("talon: alloc failed");
+            list.appendSlice(cells) catch @panic("talon: alloc failed");
+            list.items[idx] = .{ .child = left_id, .key = s.sep_key };
+            list.insert(idx + 1, .{ .child = s.right_id, .key = old_key }) catch
+                @panic("talon: alloc failed");
+            encodeInternalCellsIntoPage(arena, parent, list.items);
+        } else {
+            cells[idx].child = left_id;
+            encodeInternalCellsIntoPage(arena, parent, cells);
+        }
+    }
+
+    fn cowSplitLeaf(self: *BTree, arena: Allocator, p: *Page, old_id: u64) CowSplit {
         const cells = parseLeafCells(arena, p);
         // TigerStyle: need at least 2 cells to split
         assert(cells.items.len >= 2);
@@ -1305,13 +1480,13 @@ const BTree = struct {
         const left_cells = cells.items[0..mid];
         const right_cells = cells.items[mid..];
 
-        // Allocate and write right page
+        // Right half is always a fresh append-only page.
         const right_id = self.file.allocPage();
         var right_page = Page{
             .id = right_id,
             .flags = page_type_leaf,
             .count = @intCast(right_cells.len),
-            .next = p.next,
+            .next = 0,
             .cell_data = &.{},
             .slots = &.{},
             .dirty = true,
@@ -1320,18 +1495,19 @@ const BTree = struct {
         encodeLeafCellsIntoPage(arena, &right_page, right_cells);
         self.writePageEncoded(&right_page);
 
-        // Update left page
+        // Left half is written with copy-on-write.
+        const left_id = self.cowTarget(old_id);
+        p.id = left_id;
         p.count = @intCast(left_cells.len);
         p.next = right_id;
         encodeLeafCellsIntoPage(arena, p, left_cells);
-        p.dirty = true;
         self.writePageEncoded(p);
 
         const sep = arena.dupe(u8, right_cells[0].key) catch @panic("talon: alloc failed");
-        return .{ .sep_key = sep, .right_id = right_id };
+        return .{ .left_id = left_id, .sep_key = sep, .right_id = right_id };
     }
 
-    fn splitInternal(self: *BTree, arena: Allocator, p: *Page) SplitResult {
+    fn cowSplitInternal(self: *BTree, arena: Allocator, p: *Page, old_id: u64) CowSplit {
         const cells = parseInternalCells(arena, p);
         // TigerStyle: need at least 3 cells
         assert(cells.len >= 3);
@@ -1383,12 +1559,13 @@ const BTree = struct {
         encodeInternalCellsIntoPage(arena, &right_page, right_cells);
         self.writePageEncoded(&right_page);
 
+        const left_id = self.cowTarget(old_id);
+        p.id = left_id;
         p.count = @intCast(left_count);
         encodeInternalCellsIntoPage(arena, p, left_cells);
-        p.dirty = true;
         self.writePageEncoded(p);
 
-        return .{ .sep_key = promoted_key, .right_id = right_id };
+        return .{ .left_id = left_id, .sep_key = promoted_key, .right_id = right_id };
     }
 
     fn newRoot(self: *BTree, arena: Allocator, left_id: u64, sep_key: []const u8, right_id: u64) void {
@@ -1471,13 +1648,6 @@ const BTree = struct {
 
 const RawPathEntry = struct { id: u64, index: usize };
 
-const PathEntry = struct {
-    page: Page = undefined,
-    id: u64 = 0,
-    index: usize = 0,
-    decoded: bool = false,
-};
-
 // ============================================================================
 // Raw page search (zero-alloc)
 // ============================================================================
@@ -1512,6 +1682,15 @@ fn searchInternalRawIdx(cell_data: []const u8, count: usize, key: []const u8, pa
     const o: usize = std.mem.readInt(u16, cell_data[slot_base + lo * 2 ..][0..2], .little);
     const child = std.mem.readInt(u64, cell_data[o..][0..8], .little);
     return .{ .index = lo, .child = child };
+}
+
+/// Read the child page id at slot `idx` of a raw internal page.
+fn rawInternalChildAt(raw: []const u8, count: usize, idx: usize, page_size: usize) u64 {
+    _ = page_size;
+    const cell_data = raw[page_header_size..];
+    const slot_base = cell_data.len - count * 2;
+    const o: usize = std.mem.readInt(u16, cell_data[slot_base + idx * 2 ..][0..2], .little);
+    return std.mem.readInt(u64, cell_data[o..][0..8], .little);
 }
 
 fn rawInternalCellKey(cell_data: []const u8, count: usize, idx: usize, page_size: usize) ?[]const u8 {
@@ -1680,12 +1859,6 @@ fn binarySearchInternal(cells: []const InternalCell, key: []const u8) usize {
     return lo;
 }
 
-fn searchInternalDecoded(p: *const Page) struct { index: usize, child: u64 } {
-    _ = p;
-    // Placeholder - used by insertSlow
-    return .{ .index = 0, .child = 0 };
-}
-
 fn removeFromLeaf(arena: Allocator, p: *Page, key: []const u8) bool {
     var cells = parseLeafCells(arena, p);
     const idx = leafSearchIdx(cells.items, key);
@@ -1694,26 +1867,6 @@ fn removeFromLeaf(arena: Allocator, p: *Page, key: []const u8) bool {
     p.count -= 1;
     encodeLeafCellsIntoPage(arena, p, cells.items);
     return true;
-}
-
-fn insertIntoInternal(arena: Allocator, p: *Page, key: []const u8, right_child: u64) void {
-    const cells_raw = parseInternalCells(arena, p);
-    var cells = ManagedArrayList(InternalCell).initCapacity(arena, cells_raw.len + 1) catch
-        @panic("talon: alloc failed");
-    cells.appendSlice(cells_raw) catch @panic("talon: alloc failed");
-
-    var idx: usize = 0;
-    while (idx < cells.items.len - 1) : (idx += 1) {
-        const cell_key = cells.items[idx].key orelse break;
-        if (std.mem.order(u8, key, cell_key) == .lt) break;
-    }
-
-    const new_cell = InternalCell{ .child = cells.items[idx].child, .key = key };
-    cells.items[idx].child = right_child;
-    cells.insert(idx, new_cell) catch @panic("talon: alloc failed");
-    p.count += 1;
-
-    encodeInternalCellsIntoPage(arena, p, cells.items);
 }
 
 fn encodeLeafCellsIntoPage(arena: Allocator, p: *Page, cells: []const LeafCell) void {
@@ -1757,20 +1910,35 @@ pub const TreeIterator = struct {
     lower: ?[]const u8,
     upper: ?[]const u8,
 
-    // mmap zero-copy state
+    // Path stack: the chain of internal nodes from root to the current leaf.
+    // Leaf-to-leaf traversal walks this stack (ascend until a sibling exists,
+    // then descend leftmost) rather than following leaf `next` pointers, which
+    // copy-on-write cannot keep consistent across a commit.
+    stack: [max_tree_depth]Frame = undefined,
+    depth: usize = 0,
+
+    // mmap zero-copy leaf state
     cell_data: ?[]const u8 = null,
     cell_off: usize = 0,
-    next_pg_id: u64 = 0,
     page_in_bounds: bool = false,
 
     idx: usize = 0,
     count: usize = 0,
     valid: bool = false,
+    corrupt: bool = false,
+
+    const Frame = struct { id: u64, child_idx: usize, count: usize };
+
+    /// True if iteration stopped because a page failed its checksum.
+    pub fn corrupted(self: *const TreeIterator) bool {
+        return self.corrupt;
+    }
 
     pub fn first(self: *TreeIterator) bool {
+        self.depth = 0;
         var pgid = self.tree.root;
         while (true) {
-            const raw = self.tree.file.readPageRaw(pgid) orelse return false;
+            const raw = self.readVerified(pgid) orelse return false;
             const flags = std.mem.readInt(u16, raw[0..2], .little);
             const count: usize = std.mem.readInt(u16, raw[2..4], .little);
 
@@ -1779,8 +1947,14 @@ pub const TreeIterator = struct {
                 self.seekTo(self.lower);
                 return self.advance();
             }
+            // TigerStyle: internal node must have children.
+            assert(flags == page_type_internal);
             const cell_data = raw[page_header_size..];
-            pgid = searchInternalRaw(cell_data, count, self.lower orelse &.{}, self.tree.page_size);
+            const result = searchInternalRawIdx(cell_data, count, self.lower orelse &.{}, self.tree.page_size);
+            assert(self.depth < max_tree_depth);
+            self.stack[self.depth] = .{ .id = pgid, .child_idx = result.index, .count = count };
+            self.depth += 1;
+            pgid = result.child;
         }
     }
 
@@ -1793,6 +1967,54 @@ pub const TreeIterator = struct {
             self.cell_off = std.mem.readInt(u16, cd[slot_base + self.idx * 2 ..][0..2], .little);
         }
         return self.advance();
+    }
+
+    /// Read a page raw and verify its checksum. Returns null (and records the
+    /// condition) on mmap-unavailable or corruption — never garbage.
+    fn readVerified(self: *TreeIterator, pgid: u64) ?[]const u8 {
+        const raw = self.tree.file.readPageRaw(pgid) orelse return null;
+        if (!pageChecksumValid(raw, self.tree.page_size)) {
+            self.corrupt = true;
+            return null;
+        }
+        return raw;
+    }
+
+    /// Advance to the next leaf via the path stack: ascend until a frame has an
+    /// unvisited sibling child, then descend leftmost to a leaf. Returns false
+    /// when the tree is exhausted (or a page is corrupt).
+    fn nextLeaf(self: *TreeIterator) bool {
+        while (self.depth > 0) {
+            const f = &self.stack[self.depth - 1];
+            f.child_idx += 1;
+            if (f.child_idx < f.count) {
+                const raw = self.readVerified(f.id) orelse return false;
+                const child = rawInternalChildAt(raw, f.count, f.child_idx, self.tree.page_size);
+                return self.descendLeftmost(child);
+            }
+            self.depth -= 1;
+        }
+        return false;
+    }
+
+    /// Descend from `start` to the leftmost leaf beneath it, pushing internal
+    /// frames (child_idx = 0) as it goes. Sets up leaf state on arrival.
+    fn descendLeftmost(self: *TreeIterator, start: u64) bool {
+        var pgid = start;
+        while (true) {
+            const raw = self.readVerified(pgid) orelse return false;
+            const flags = std.mem.readInt(u16, raw[0..2], .little);
+            const count: usize = std.mem.readInt(u16, raw[2..4], .little);
+            if (flags == page_type_leaf) {
+                self.initRawLeaf(raw, count);
+                return true;
+            }
+            assert(flags == page_type_internal);
+            assert(self.depth < max_tree_depth);
+            self.stack[self.depth] = .{ .id = pgid, .child_idx = 0, .count = count };
+            self.depth += 1;
+            pgid = rawInternalChildAt(raw, count, 0, self.tree.page_size);
+        }
     }
 
     pub fn key(self: *const TreeIterator) []const u8 {
@@ -1818,7 +2040,6 @@ pub const TreeIterator = struct {
 
     fn initRawLeaf(self: *TreeIterator, raw: []const u8, count: usize) void {
         self.count = count;
-        self.next_pg_id = std.mem.readInt(u64, raw[8..16], .little);
         self.cell_data = raw[page_header_size..];
         self.idx = 0;
         self.page_in_bounds = false;
@@ -1901,16 +2122,11 @@ pub const TreeIterator = struct {
                 return true;
             }
 
-            if (self.next_pg_id == invalid_page_id or self.next_pg_id == 0) {
+            // Current leaf exhausted; advance to the next leaf via the stack.
+            if (!self.nextLeaf()) {
                 self.valid = false;
                 return false;
             }
-            const raw = self.tree.file.readPageRaw(self.next_pg_id) orelse {
-                self.valid = false;
-                return false;
-            };
-            const count: usize = std.mem.readInt(u16, raw[2..4], .little);
-            self.initRawLeaf(raw, count);
         }
     }
 };
@@ -1993,7 +2209,7 @@ pub const Batch = struct {
         self.sorted_at = 0; // invalidate sort cache
     }
 
-    pub fn get(self: *Batch, key: []const u8) ?[]u8 {
+    pub fn get(self: *Batch, key: []const u8) !?[]u8 {
         assert(!self.committed);
 
         // Check delete ranges first
@@ -2044,7 +2260,7 @@ pub const Batch = struct {
 
     /// Zero-alloc batch get: copies value into caller's fixed buffer.
     /// Checks batch writes first, then falls back to tree via mmap.
-    pub fn getInto(self: *Batch, key: []const u8, out: []u8) ?[]const u8 {
+    pub fn getInto(self: *Batch, key: []const u8, out: []u8) !?[]const u8 {
         assert(!self.committed);
 
         // Check delete ranges
@@ -2098,7 +2314,7 @@ pub const Batch = struct {
         return self.db.getInto(key, out);
     }
 
-    pub fn directGet(self: *Batch, key: []const u8) ?[]u8 {
+    pub fn directGet(self: *Batch, key: []const u8) !?[]u8 {
         assert(!self.committed);
         return self.db.getInternal(key);
     }
@@ -2119,6 +2335,9 @@ pub const Batch = struct {
 
         self.db.rwlock.lock();
         defer self.db.rwlock.unlock();
+
+        // Snapshot the copy-on-write boundary for this commit's tree work.
+        self.db.tree.beginTxn();
 
         if (single_mutation) {
             // TigerStyle: single-mutation fast path uses pre-allocated fixed buffer.
@@ -2659,7 +2878,9 @@ pub const DB = struct {
         }
     }
 
-    pub fn getOwned(self: *DB, allocator: Allocator, key_in: []const u8) ?[]u8 {
+    /// Get with a caller-supplied allocator. Returns error.PageCorrupt if a page
+    /// on the read path fails its checksum (never garbage, never silent).
+    pub fn getOwned(self: *DB, allocator: Allocator, key_in: []const u8) !?[]u8 {
         if (self.closed) return null;
         self.rwlock.lockShared();
         defer self.rwlock.unlockShared();
@@ -2667,21 +2888,21 @@ pub const DB = struct {
     }
 
     /// Get using DB's own allocator. Caller must free the returned slice.
-    pub fn get(self: *DB, key_in: []const u8) ?[]u8 {
+    pub fn get(self: *DB, key_in: []const u8) !?[]u8 {
         return self.getOwned(self.allocator, key_in);
     }
 
     /// Zero-alloc get: copies value into caller's fixed buffer.
     /// Returns a subslice of `out` with the value, or null if not found.
     /// TigerStyle: caller owns the buffer, no heap allocation on the read path.
-    pub fn getInto(self: *DB, key_in: []const u8, out: []u8) ?[]const u8 {
+    pub fn getInto(self: *DB, key_in: []const u8, out: []u8) !?[]const u8 {
         if (self.closed) return null;
         self.rwlock.lockShared();
         defer self.rwlock.unlockShared();
         return self.tree.getInto(key_in, &self.vlog, out);
     }
 
-    fn getInternal(self: *DB, key_in: []const u8) ?[]u8 {
+    fn getInternal(self: *DB, key_in: []const u8) !?[]u8 {
         if (self.closed) return null;
         self.rwlock.lockShared();
         defer self.rwlock.unlockShared();
@@ -2955,7 +3176,7 @@ fn closeTestDB(db: *DB, comptime suffix: []const u8) void {
 test "get empty" {
     const db = try openTestDB("empty");
     defer closeTestDB(db, "empty");
-    const v = db.get("missing");
+    const v = try db.get("missing");
     if (v) |val| std.testing.allocator.free(val);
     try std.testing.expect(v == null);
 }
@@ -2969,7 +3190,7 @@ test "set and get" {
     b.commit();
     db.closeBatch(b);
 
-    const v = db.get("hello");
+    const v = try db.get("hello");
     defer if (v) |val| std.testing.allocator.free(val);
     try std.testing.expect(v != null);
     try std.testing.expectEqualStrings("world", v.?);
@@ -2991,15 +3212,15 @@ test "delete" {
     b2.commit();
     db.closeBatch(b2);
 
-    const va = db.get("a");
+    const va = try db.get("a");
     defer if (va) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("1", va.?);
 
-    const vb = db.get("b");
+    const vb = try db.get("b");
     if (vb) |v| std.testing.allocator.free(v);
     try std.testing.expect(vb == null);
 
-    const vc = db.get("c");
+    const vc = try db.get("c");
     defer if (vc) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("3", vc.?);
 }
@@ -3015,7 +3236,7 @@ test "batch read-your-writes" {
 
     const b2 = db.newBatch();
     b2.set("key", "v2");
-    const v = b2.get("key");
+    const v = try b2.get("key");
     defer if (v) |val| std.testing.allocator.free(val);
     try std.testing.expectEqualStrings("v2", v.?);
     b2.close();
@@ -3041,7 +3262,7 @@ test "many keys" {
     for (0..n) |i| {
         const key = std.fmt.bufPrint(&key_buf, "key-{d:0>6}", .{i}) catch unreachable;
         const expected = std.fmt.bufPrint(&val_buf, "val-{d:0>6}", .{i}) catch unreachable;
-        const v = db.get(key);
+        const v = try db.get(key);
         defer if (v) |val| std.testing.allocator.free(val);
         try std.testing.expect(v != null);
         try std.testing.expectEqualStrings(expected, v.?);
@@ -3067,7 +3288,7 @@ test "split leaf" {
     for (0..200) |i| {
         const k = std.fmt.bufPrint(&key_buf, "key-{d:0>4}", .{i}) catch unreachable;
         const expected = std.fmt.bufPrint(&val_buf, "value-{d:0>4}", .{i}) catch unreachable;
-        const v = db.get(k);
+        const v = try db.get(k);
         defer if (v) |val| std.testing.allocator.free(val);
         try std.testing.expect(v != null);
         try std.testing.expectEqualStrings(expected, v.?);
@@ -3125,7 +3346,7 @@ test "persistence" {
     {
         const db = try DB.open(std.testing.allocator, path, .{});
         defer db.close();
-        const v = db.get("survive");
+        const v = try db.get("survive");
         defer if (v) |val| std.testing.allocator.free(val);
         try std.testing.expect(v != null);
         try std.testing.expectEqualStrings("restart", v.?);
@@ -3146,7 +3367,7 @@ test "update" {
     b2.commit();
     db.closeBatch(b2);
 
-    const v = db.get("key");
+    const v = try db.get("key");
     defer if (v) |val| std.testing.allocator.free(val);
     try std.testing.expectEqualStrings("v2", v.?);
 }
@@ -3179,15 +3400,15 @@ test "deleteRange basic" {
     b2.commit();
     db.closeBatch(b2);
 
-    const va = db.get("a");
+    const va = try db.get("a");
     defer if (va) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("1", va.?);
 
-    try std.testing.expect(db.get("b") == null);
-    try std.testing.expect(db.get("c") == null);
-    try std.testing.expect(db.get("d") == null);
+    try std.testing.expect((try db.get("b")) == null);
+    try std.testing.expect((try db.get("c")) == null);
+    try std.testing.expect((try db.get("d")) == null);
 
-    const ve = db.get("e");
+    const ve = try db.get("e");
     defer if (ve) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("5", ve.?);
 }
@@ -3208,11 +3429,11 @@ test "deleteRange empty range" {
     b2.commit();
     db.closeBatch(b2);
 
-    const va = db.get("a");
+    const va = try db.get("a");
     defer if (va) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("1", va.?);
 
-    const vz = db.get("z");
+    const vz = try db.get("z");
     defer if (vz) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("2", vz.?);
 }
@@ -3242,17 +3463,17 @@ test "deleteRange with point mutations in same batch" {
     b2.commit();
     db.closeBatch(b2);
 
-    try std.testing.expect(db.get("j|001") == null);
-    try std.testing.expect(db.get("jp|001") == null);
-    try std.testing.expect(db.get("rl|001|0") == null);
+    try std.testing.expect((try db.get("j|001")) == null);
+    try std.testing.expect((try db.get("jp|001")) == null);
+    try std.testing.expect((try db.get("rl|001|0")) == null);
 
     // Point SET should win over range delete
-    const v_override = db.get("rl|002|0");
+    const v_override = try db.get("rl|002|0");
     defer if (v_override) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("override", v_override.?);
 
     // Unaffected keys remain
-    const v2 = db.get("j|002");
+    const v2 = try db.get("j|002");
     defer if (v2) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("job2", v2.?);
 }
@@ -3306,28 +3527,28 @@ test "deleteRange bulk (Corvo purge pattern)" {
     // Verify purged keys are gone
     for (0..200) |i| {
         var k = std.fmt.bufPrint(&key_buf, "j|{d:0>6}", .{i}) catch unreachable;
-        try std.testing.expect(db.get(k) == null);
+        try std.testing.expect((try db.get(k)) == null);
 
         k = std.fmt.bufPrint(&key_buf, "jp|{d:0>6}", .{i}) catch unreachable;
-        try std.testing.expect(db.get(k) == null);
+        try std.testing.expect((try db.get(k)) == null);
 
         if (i % 3 == 0) {
             k = std.fmt.bufPrint(&key_buf, "rl|{d:0>6}|0", .{i}) catch unreachable;
-            try std.testing.expect(db.get(k) == null);
+            try std.testing.expect((try db.get(k)) == null);
         }
     }
 
     // Verify surviving keys
     for (200..500) |i| {
         var k = std.fmt.bufPrint(&key_buf, "j|{d:0>6}", .{i}) catch unreachable;
-        const v = db.get(k);
+        const v = try db.get(k);
         defer if (v) |val| std.testing.allocator.free(val);
         const expected = std.fmt.bufPrint(&val_buf, "job-{d}", .{i}) catch unreachable;
         try std.testing.expectEqualStrings(expected, v.?);
 
         if (i % 3 == 0) {
             k = std.fmt.bufPrint(&key_buf, "rl|{d:0>6}|0", .{i}) catch unreachable;
-            const rv = db.get(k);
+            const rv = try db.get(k);
             defer if (rv) |val| std.testing.allocator.free(val);
             try std.testing.expectEqualStrings("idx", rv.?);
         }

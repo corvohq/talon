@@ -242,7 +242,8 @@ fn localDel(allocator: Allocator, local: *std.StringHashMap(?[]const u8), key: [
 fn simVerifyAll(allocator: Allocator, db: *talon.DB, shadow: *const std.StringHashMap([]const u8), batch_num: usize, seed: u64) void {
     var it = shadow.iterator();
     while (it.next()) |entry| {
-        const got = db.get(entry.key_ptr.*);
+        const got = db.get(entry.key_ptr.*) catch |e|
+            std.debug.panic("batch {d} (seed {d}): key '{s}' read error {s}", .{ batch_num, seed, entry.key_ptr.*, @errorName(e) });
         defer if (got) |v| allocator.free(v);
 
         if (got == null) {
@@ -353,7 +354,8 @@ fn simCheckpointRestore(allocator: Allocator, db: *talon.DB, shadow: *const std.
     var checked: usize = 0;
     var it = shadow.iterator();
     while (it.next()) |entry| {
-        const got = tmp_db.get(entry.key_ptr.*);
+        const got = tmp_db.get(entry.key_ptr.*) catch |e|
+            std.debug.panic("batch {d} (seed {d}): post-restore read error {s}", .{ batch_num, seed, @errorName(e) });
         defer if (got) |v| allocator.free(v);
 
         if (got == null) {
