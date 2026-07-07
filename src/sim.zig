@@ -172,6 +172,227 @@ pub fn main() !void {
     print("simulator complete: {d} batches, {d} live keys, pages={d} tx={d} vlog={d}\n", .{
         batch_num, shadow.count(), s.page_count, s.tx_id, s.vlog_size,
     });
+
+    // Crash-injection phase: build committed state in a fresh DB, simulate a
+    // crash (clean reopen, torn newest root, or a bit-rotted committed page),
+    // reopen, and assert the DB is a valid tree equal to the last (or previous)
+    // committed snapshot — never corrupt, never garbage.
+    const crash_cycles: usize = 80;
+    simCrashPhase(allocator, random, seed, crash_cycles);
+    print("crash-injection complete: {d} cycles (clean / torn-root / bit-rot)\n", .{crash_cycles});
+}
+
+// --- Crash injection ---
+
+const CrashMeta = struct { root: u64, page_count: u64, tx_id: u64 };
+
+/// Parse both meta slots from the file and return the newest (highest tx_id).
+fn crashReadNewestMeta(path: []const u8, page_size: usize) !CrashMeta {
+    const f = try std.fs.cwd().openFile(path, .{});
+    defer f.close();
+    var best: ?CrashMeta = null;
+    var slot: usize = 0;
+    while (slot < 2) : (slot += 1) {
+        var buf: [64]u8 = undefined;
+        preadExact(f, &buf, @intCast(slot * page_size)) catch continue;
+        if (!std.mem.eql(u8, buf[0..4], "TLON")) continue;
+        const cm = CrashMeta{
+            .page_count = std.mem.readInt(u64, buf[16..24], .little),
+            .root = std.mem.readInt(u64, buf[24..32], .little),
+            .tx_id = std.mem.readInt(u64, buf[40..48], .little),
+        };
+        if (best == null or cm.tx_id > best.?.tx_id) best = cm;
+    }
+    return best orelse error.NoMeta;
+}
+
+/// Flip a byte covered by the page checksum (outside [16..24]) on a closed file.
+fn crashCorruptPage(path: []const u8, page_size: usize, id: u64) !void {
+    const f = try std.fs.cwd().openFile(path, .{ .mode = .read_write });
+    defer f.close();
+    const off: u64 = id * @as(u64, @intCast(page_size)) + page_size / 2;
+    var b: [1]u8 = undefined;
+    try preadExact(f, &b, off);
+    b[0] ^= 0xFF;
+    var written: usize = 0;
+    while (written < 1) written += try f.pwrite(b[written..], off + written);
+}
+
+fn preadExact(f: std.fs.File, buf: []u8, offset: u64) !void {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = try f.pread(buf[total..], offset + total);
+        if (n == 0) return error.Eof;
+        total += n;
+    }
+}
+
+fn cloneShadow(allocator: Allocator, src: *const std.StringHashMap([]const u8)) std.StringHashMap([]const u8) {
+    var dst = std.StringHashMap([]const u8).init(allocator);
+    var it = src.iterator();
+    while (it.next()) |e| {
+        dst.put(
+            allocator.dupe(u8, e.key_ptr.*) catch @panic("oom"),
+            allocator.dupe(u8, e.value_ptr.*) catch @panic("oom"),
+        ) catch @panic("oom");
+    }
+    return dst;
+}
+
+fn freeShadow(allocator: Allocator, s: *std.StringHashMap([]const u8)) void {
+    var it = s.iterator();
+    while (it.next()) |e| {
+        allocator.free(e.key_ptr.*);
+        allocator.free(e.value_ptr.*);
+    }
+    s.deinit();
+}
+
+fn shadowSet(allocator: Allocator, s: *std.StringHashMap([]const u8), key: []const u8, val: []const u8) void {
+    if (s.getPtr(key)) |old| {
+        allocator.free(old.*);
+        old.* = allocator.dupe(u8, val) catch @panic("oom");
+    } else {
+        s.put(allocator.dupe(u8, key) catch @panic("oom"), allocator.dupe(u8, val) catch @panic("oom")) catch @panic("oom");
+    }
+}
+
+fn shadowDel(allocator: Allocator, s: *std.StringHashMap([]const u8), key: []const u8) void {
+    if (s.fetchRemove(key)) |kv| {
+        allocator.free(kv.key);
+        allocator.free(kv.value);
+    }
+}
+
+fn simCrashPhase(allocator: Allocator, random: std.Random, seed: u64, cycles: usize) void {
+    const page_size = talon.default_page_size;
+    var path_buf: [96]u8 = undefined;
+
+    for (0..cycles) |cycle| {
+        const path = std.fmt.bufPrint(&path_buf, "/tmp/talon-zig-sim-crash-{d}.db", .{cycle}) catch unreachable;
+        var vlog_buf: [110]u8 = undefined;
+        const vlog_path = std.fmt.bufPrint(&vlog_buf, "{s}.vlog", .{path}) catch unreachable;
+        std.fs.cwd().deleteFile(path) catch {};
+        std.fs.cwd().deleteFile(vlog_path) catch {};
+
+        // `shadow` = committed state after all batches. `prev` = committed state
+        // immediately before the most recent commit that actually advanced the
+        // meta (tx_id) — i.e. the snapshot recovery falls back to if the newest
+        // root tears. No-op commits (deletes of missing keys) don't advance tx_id
+        // and must not shift `prev`.
+        var shadow = std.StringHashMap([]const u8).init(allocator);
+        var prev = std.StringHashMap([]const u8).init(allocator);
+
+        const batches = random.intRangeAtMost(usize, 2, 12);
+        {
+            const db = talon.DB.open(allocator, path, .{ .check_invariants = true }) catch
+                std.debug.panic("crash cycle {d} (seed {d}): open failed", .{ cycle, seed });
+
+            for (0..batches) |_| {
+                var snap_before = cloneShadow(allocator, &shadow);
+                const tx_before = db.stats().tx_id;
+
+                const b = db.newBatch();
+                const ops = random.intRangeAtMost(usize, 1, 40);
+                for (0..ops) |_| {
+                    const r = random.intRangeLessThan(u32, 0, 100);
+                    if (r < 70 or shadow.count() == 0) {
+                        const k = simKey(allocator, random);
+                        defer allocator.free(k);
+                        const v = simValue(allocator, random);
+                        defer allocator.free(v);
+                        b.set(k, v);
+                        shadowSet(allocator, &shadow, k, v);
+                    } else {
+                        const k = simPickKey(allocator, &shadow, random);
+                        defer allocator.free(k);
+                        b.delete(k);
+                        shadowDel(allocator, &shadow, k);
+                    }
+                }
+                b.commit();
+                db.closeBatch(b);
+
+                if (db.stats().tx_id > tx_before) {
+                    // This commit advanced the meta; its pre-state is the new
+                    // fallback target.
+                    freeShadow(allocator, &prev);
+                    prev = snap_before;
+                } else {
+                    freeShadow(allocator, &snap_before);
+                }
+            }
+            db.close();
+        }
+
+        const variant = random.intRangeLessThan(u32, 0, 3);
+        switch (variant) {
+            // Clean reopen (process crash: page cache survived) — zero loss.
+            0 => {
+                const db = talon.DB.open(allocator, path, .{ .check_invariants = true }) catch
+                    std.debug.panic("crash cycle {d} (seed {d}): clean reopen failed", .{ cycle, seed });
+                db.checkInvariants();
+                simVerifyAll(allocator, db, &shadow, cycle, seed);
+                simVerifyIterator(allocator, db, &shadow, cycle, seed);
+                db.close();
+            },
+            // Torn newest root (power loss: meta persisted, new root did not).
+            1 => {
+                const m = crashReadNewestMeta(path, page_size) catch
+                    std.debug.panic("crash cycle {d} (seed {d}): read meta failed", .{ cycle, seed });
+                crashCorruptPage(path, page_size, m.root) catch
+                    std.debug.panic("crash cycle {d} (seed {d}): corrupt root failed", .{ cycle, seed });
+                const db = talon.DB.open(allocator, path, .{ .check_invariants = true }) catch
+                    std.debug.panic("crash cycle {d} (seed {d}): fallback reopen failed (must fall back, not error)", .{ cycle, seed });
+                db.checkInvariants();
+                // Must equal the previous committed snapshot exactly.
+                simVerifyAll(allocator, db, &prev, cycle, seed);
+                simVerifyIterator(allocator, db, &prev, cycle, seed);
+                db.close();
+            },
+            // Bit-rot a random committed page (may be live or leaked).
+            2 => {
+                const m = crashReadNewestMeta(path, page_size) catch
+                    std.debug.panic("crash cycle {d} (seed {d}): read meta failed", .{ cycle, seed });
+                if (m.page_count > 3) {
+                    var target = random.intRangeLessThan(u64, 2, m.page_count);
+                    if (target == m.root and m.page_count > 3) target = 2; // avoid root: test deep detection
+                    crashCorruptPage(path, page_size, target) catch
+                        std.debug.panic("crash cycle {d} (seed {d}): corrupt page failed", .{ cycle, seed });
+                }
+                const db = talon.DB.open(allocator, path, .{}) catch
+                    std.debug.panic("crash cycle {d} (seed {d}): bit-rot reopen wiped/errored file", .{ cycle, seed });
+                crashVerifySafe(allocator, db, &shadow, cycle, seed);
+                db.close();
+            },
+            else => unreachable,
+        }
+
+        freeShadow(allocator, &shadow);
+        freeShadow(allocator, &prev);
+        std.fs.cwd().deleteFile(path) catch {};
+        std.fs.cwd().deleteFile(vlog_path) catch {};
+    }
+}
+
+/// Under bit-rot, every live key must read as its exact value or surface
+/// error.PageCorrupt — never a wrong value and never a silent not-found.
+fn crashVerifySafe(allocator: Allocator, db: *talon.DB, shadow: *const std.StringHashMap([]const u8), cycle: usize, seed: u64) void {
+    var it = shadow.iterator();
+    while (it.next()) |entry| {
+        const got = db.get(entry.key_ptr.*) catch |e| {
+            if (e != error.PageCorrupt)
+                std.debug.panic("crash cycle {d} (seed {d}): unexpected read error {s}", .{ cycle, seed, @errorName(e) });
+            continue;
+        };
+        defer if (got) |v| allocator.free(v);
+        if (got == null) {
+            std.debug.panic("crash cycle {d} (seed {d}): key '{s}' silently missing after bit-rot", .{ cycle, seed, entry.key_ptr.* });
+        }
+        if (!std.mem.eql(u8, got.?, entry.value_ptr.*)) {
+            std.debug.panic("crash cycle {d} (seed {d}): key '{s}' returned GARBAGE after bit-rot", .{ cycle, seed, entry.key_ptr.* });
+        }
+    }
 }
 
 // --- Key/Value generators ---

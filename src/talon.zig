@@ -320,7 +320,6 @@ const Page = struct {
     next: u64,
     cell_data: []u8,
     slots: []u16,
-    dirty: bool = false,
     allocator: Allocator,
 
     fn isLeaf(self: *const Page) bool {
@@ -1489,7 +1488,6 @@ const BTree = struct {
             .next = 0,
             .cell_data = &.{},
             .slots = &.{},
-            .dirty = true,
             .allocator = arena,
         };
         encodeLeafCellsIntoPage(arena, &right_page, right_cells);
@@ -1553,7 +1551,6 @@ const BTree = struct {
             .next = 0,
             .cell_data = &.{},
             .slots = &.{},
-            .dirty = true,
             .allocator = arena,
         };
         encodeInternalCellsIntoPage(arena, &right_page, right_cells);
@@ -1581,7 +1578,6 @@ const BTree = struct {
             .next = 0,
             .cell_data = &.{},
             .slots = &.{},
-            .dirty = true,
             .allocator = arena,
         };
         encodeInternalCellsIntoPage(arena, &root_page, &cells);
@@ -2402,6 +2398,19 @@ pub const Batch = struct {
             }
         }
 
+        // Skip the commit point entirely when nothing durably changed (e.g. a
+        // delete of a missing key). Advancing tx_id and rewriting the meta with
+        // the SAME root would leave two committed metas sharing a root — and if
+        // that root ever tears, recovery would have no intact snapshot to fall
+        // back to. Under copy-on-write, any real tree change produces a new root,
+        // so an unchanged root means a genuine no-op.
+        const new_root = self.db.tree.root;
+        const new_vlog_size: u64 = @intCast(self.db.vlog.size);
+        if (new_root == self.db.file.meta.root and new_vlog_size == self.db.file.meta.vlog_size) {
+            if (self.db.opts.check_invariants) self.db.checkInvariantsLocked();
+            return;
+        }
+
         // Sync protocol: data pages must be durable before meta commit.
         // Meta page is the commit point — if we crash after meta write,
         // the new meta references pages that must already be on disk.
@@ -2411,8 +2420,8 @@ pub const Batch = struct {
         }
 
         // Write meta
-        self.db.file.meta.root = self.db.tree.root;
-        self.db.file.meta.vlog_size = @intCast(self.db.vlog.size);
+        self.db.file.meta.root = new_root;
+        self.db.file.meta.vlog_size = new_vlog_size;
         self.db.file.meta.tx_id += 1;
         const slot: usize = @intCast(self.db.file.meta.tx_id % 2);
         self.db.file.writeMetaPage(slot, &self.db.file.meta);
@@ -3553,4 +3562,172 @@ test "deleteRange bulk (Corvo purge pattern)" {
             try std.testing.expectEqualStrings("idx", rv.?);
         }
     }
+}
+
+// ============================================================================
+// Crash-injection tests (COW integrity)
+// ============================================================================
+
+/// Flip a byte covered by the page checksum (outside the [16..24] checksum
+/// field), simulating a torn/bit-rotted page while the DB is closed.
+fn crashCorruptPage(path: []const u8, page_size: usize, id: u64) !void {
+    const f = try std.fs.cwd().openFile(path, .{ .mode = .read_write });
+    defer f.close();
+    const off: u64 = id * @as(u64, @intCast(page_size)) + page_size / 2;
+    var b: [1]u8 = undefined;
+    try preadAll(f, &b, off);
+    b[0] ^= 0xFF;
+    try pwriteAll(f, &b, off);
+}
+
+/// Corrupt a meta slot (flip a byte in its CRC'd region) so decodeMeta rejects it.
+fn crashCorruptMeta(path: []const u8, page_size: usize, slot: usize) !void {
+    const f = try std.fs.cwd().openFile(path, .{ .mode = .read_write });
+    defer f.close();
+    const off: u64 = @as(u64, @intCast(slot * page_size)) + 20;
+    var b: [1]u8 = undefined;
+    try preadAll(f, &b, off);
+    b[0] ^= 0xFF;
+    try pwriteAll(f, &b, off);
+}
+
+/// Read the newest committed meta directly from the file's two slots.
+fn crashNewestMeta(path: []const u8, page_size: usize) !Meta {
+    const f = try std.fs.cwd().openFile(path, .{});
+    defer f.close();
+    var b0: [meta_size]u8 = undefined;
+    var b1: [meta_size]u8 = undefined;
+    try preadAll(f, &b0, 0);
+    try preadAll(f, &b1, @intCast(page_size));
+    const m0 = decodeMeta(&b0);
+    const m1 = decodeMeta(&b1);
+    if (m0) |a| {
+        if (m1) |b| return if (b.tx_id > a.tx_id) b else a;
+        return a;
+    }
+    return m1.?;
+}
+
+test "crash: torn newest root falls back to previous snapshot" {
+    const path = testTempPath("crash-fallback");
+    const vlog_path = testTempVlogPath("crash-fallback");
+    std.fs.cwd().deleteFile(path) catch {};
+    std.fs.cwd().deleteFile(vlog_path) catch {};
+    defer {
+        std.fs.cwd().deleteFile(path) catch {};
+        std.fs.cwd().deleteFile(vlog_path) catch {};
+    }
+
+    // Two committed snapshots: S1 {A=1, keep=x} then S2 overwrites A=2. Under COW
+    // the S2 commit allocates a fresh root, leaving S1's root + pages intact.
+    {
+        const db = try DB.open(std.testing.allocator, path, .{});
+        const b = db.newBatch();
+        b.set("A", "1");
+        b.set("keep", "x");
+        b.commit();
+        db.closeBatch(b);
+
+        const b2 = db.newBatch();
+        b2.set("A", "2");
+        b2.commit();
+        db.closeBatch(b2);
+        db.close();
+    }
+
+    // Simulate power loss: the newest meta persisted but its new root page did
+    // not (torn). recoverMeta must fall back to S1, not surface a hybrid tree.
+    const m = try crashNewestMeta(path, default_page_size);
+    try crashCorruptPage(path, default_page_size, m.root);
+
+    {
+        const db = try DB.open(std.testing.allocator, path, .{ .check_invariants = true });
+        defer db.close();
+
+        db.checkInvariants(); // valid tree, no torn hybrid
+
+        const va = try db.get("A");
+        defer if (va) |v| std.testing.allocator.free(v);
+        try std.testing.expectEqualStrings("1", va.?); // reverted to S1, not "2"
+
+        const vk = try db.get("keep");
+        defer if (vk) |v| std.testing.allocator.free(v);
+        try std.testing.expectEqualStrings("x", vk.?);
+    }
+}
+
+test "crash: bit-rot on a committed page is detected on read, never garbage" {
+    const path = testTempPath("crash-bitrot");
+    const vlog_path = testTempVlogPath("crash-bitrot");
+    std.fs.cwd().deleteFile(path) catch {};
+    std.fs.cwd().deleteFile(vlog_path) catch {};
+    defer {
+        std.fs.cwd().deleteFile(path) catch {};
+        std.fs.cwd().deleteFile(vlog_path) catch {};
+    }
+
+    // Build a multi-level tree so the root is internal and leaves are distinct.
+    var key_buf: [24]u8 = undefined;
+    {
+        const db = try DB.open(std.testing.allocator, path, .{});
+        const b = db.newBatch();
+        for (0..1500) |i| {
+            const k = std.fmt.bufPrint(&key_buf, "key-{d:0>6}", .{i}) catch unreachable;
+            b.set(k, "value-payload-padding");
+        }
+        b.commit();
+        db.closeBatch(b);
+        db.close();
+    }
+
+    // Corrupt every page under the root (all leaves/inner pages), leaving the
+    // meta slots and the root page itself intact.
+    const m = try crashNewestMeta(path, default_page_size);
+    try std.testing.expect(m.root >= 2);
+    var id: u64 = 2;
+    while (id < m.page_count) : (id += 1) {
+        if (id == m.root) continue;
+        try crashCorruptPage(path, default_page_size, id);
+    }
+
+    {
+        // Opens (root checksum still valid) — must NOT wipe the file.
+        const db = try DB.open(std.testing.allocator, path, .{});
+        defer db.close();
+        try std.testing.expectEqual(m.tx_id, db.stats().tx_id);
+
+        // Every descent hits a corrupt page → error.PageCorrupt, never a wrong
+        // value and never a silent not-found.
+        for (0..20) |i| {
+            const k = std.fmt.bufPrint(&key_buf, "key-{d:0>6}", .{i * 70}) catch unreachable;
+            try std.testing.expectError(error.PageCorrupt, db.get(k));
+        }
+    }
+}
+
+test "crash: both metas corrupt returns error.Corrupt, never reinitializes" {
+    const path = testTempPath("crash-nowipe");
+    const vlog_path = testTempVlogPath("crash-nowipe");
+    std.fs.cwd().deleteFile(path) catch {};
+    std.fs.cwd().deleteFile(vlog_path) catch {};
+    defer {
+        std.fs.cwd().deleteFile(path) catch {};
+        std.fs.cwd().deleteFile(vlog_path) catch {};
+    }
+
+    {
+        const db = try DB.open(std.testing.allocator, path, .{});
+        const b = db.newBatch();
+        b.set("precious", "data");
+        b.commit();
+        db.closeBatch(b);
+        db.close();
+    }
+
+    // Wreck both meta slots. An existing file with no valid meta must error, not
+    // be silently re-initialized (which would destroy "precious").
+    try crashCorruptMeta(path, default_page_size, 0);
+    try crashCorruptMeta(path, default_page_size, 1);
+
+    try std.testing.expectError(error.Corrupt, DB.open(std.testing.allocator, path, .{}));
 }
